@@ -970,7 +970,7 @@ PAGE = r"""<!doctype html>
 pre{background:#0a1120;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:320px;overflow:auto;margin:10px 0 0}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:8px;text-align:left;vertical-align:top}
 .hidden{display:none}.muted{color:var(--muted)}code{font-size:12px}
-@media(max-width:560px){.grid{grid-template-columns:1fr}.vs{grid-template-columns:1fr}h1{font-size:24px}}
+@media(max-width:560px){.wrap{padding:16px 12px 40px}.grid{grid-template-columns:1fr}.card{padding:14px}.v{padding:10px 12px}.v b{font-size:15px}h1{font-size:24px}}
 </style></head><body><div class="wrap">
 <h1>__TITLE__</h1><p class="sub">__SUBTITLE__</p>
 <div class="tabs"><button class="tab on" data-t="apps">업데이트 관리</button><button class="tab" data-t="cron">서버별 크론</button><button class="tab" data-t="jobs">실행 기록</button></div>
@@ -988,9 +988,9 @@ async function api(p,body){const r=await fetch(p,body?{method:'POST',headers:{'C
 const BADGE={latest:['b-latest','최신 버전'],update:['b-update','업데이트 가능'],error:['b-error','확인 실패'],dirty:['b-dirty','로컬 수정 있음'],run:['b-run','업데이트 중...']};
 function card(a){const st=running.includes(a.id)?'run':a.state,[cls,txt]=BADGE[st]||BADGE.error;
   const patch=a.current_patch||a.latest_patch?`현재 패치 ${esc(a.current_patch||'?')} · 원격 패치 ${esc(a.latest_patch||'?')} · ${esc(a.host_label)}`:'';
-  const note=a.ok?[a.type==='git'?`${esc(a.name.split(' ')[0])} · ${esc(a.note)} · ${esc(a.host_label)}`:patch||esc(a.host_label),a.type!=='git'?esc(a.note):'',
+  const note=a.ok?[a.type==='git'?`${esc(a.name)} · ${esc(a.note)} · ${esc(a.host_label)}`:patch||esc(a.host_label),a.type!=='git'?esc(a.note):'',
     a.dirty&&a.dirty.length?'로컬 수정: '+esc(a.dirty.join(', ')):''].filter(Boolean).join('<br>'):esc(a.error);
-  const can=st==='update'||(a.ok&&a.type==='cmd'&&st!=='run')||st==='dirty';
+  const can=st==='update'||st==='dirty'||(a.ok&&a.type==='cmd'&&st!=='run'&&(!a.latest||a.latest==='?'));
   return `<div class="card"><div class="ch"><h2>${esc(a.name)}</h2><span class="badge ${cls}">${txt}</span></div>
   <div class="host">서버 · ${esc(a.host_label)}</div>
   <div class="vs"><div class="v"><small>현재 버전</small><b>${esc(a.current||'?')}</b></div><div class="v"><small>최신 버전 / 원격</small><b>${esc(a.latest||'?')}</b></div></div>
