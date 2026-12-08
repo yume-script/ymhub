@@ -8,7 +8,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=deploy
+# 앱 systemctl restart, BookOasis docker restart, 플러그인 볼륨 쓰기 때문에 root (다른 사용자면 sudoers·docker 그룹 필요)
+User=root
 WorkingDirectory=/opt/ym_auto_updater
 ExecStart=/usr/bin/python3 /opt/ym_auto_updater/ym_auto_updater.py --env /opt/ym_auto_updater/.env serve
 Restart=on-failure

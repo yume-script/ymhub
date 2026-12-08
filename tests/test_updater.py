@@ -433,3 +433,61 @@ def test_mcp_list_apps_group(world):
     cfg, tmp, _ = world
     r = Y.mcp_call(cfg, Y.Jobs(cfg), "list_apps", {"group": "boplugin", "refresh": True})
     assert [x["id"] for x in r] == ["bo_myplug"] and r[0]["state"] == "update"
+
+
+# ---------------------------------------------------------------- systemd (스탠드얼론) / docker (BookOasis)
+@pytest.fixture
+def fake_systemctl(tmp_path, monkeypatch):
+    bin_ = tmp_path / "fakebin"
+    bin_.mkdir()
+    log = tmp_path / "systemctl.log"
+    (bin_ / "systemctl").write_text(f"""#!/bin/bash
+echo "$@" >> {log}
+case "$1" in
+  cat) [ "$2" = "alpha.service" ] || [ "$2" = "my-unit.service" ] ;;
+  is-active) [ "$2" = "--quiet" ] && exit 0; echo active ;;
+  restart) exit 0 ;;
+esac
+""")
+    (bin_ / "systemctl").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}:{os.environ['PATH']}")
+    return log
+
+
+def test_systemd_units():
+    cfg = cfg_from("YAU_APPS=a,b,c,d\nYAU_APP_a_DIR=/opt/ym_bo_chat\nYAU_APP_b_DIR=/x\nYAU_APP_b_SYSTEMD=foo.service\n"
+                   "YAU_APP_c_DIR=/x\nYAU_APP_c_SYSTEMD=off\nYAU_APP_d_TYPE=cmd\nYAU_APP_d_UPDATE_CMD=true\n")
+    assert Y.systemd_units(cfg.apps["a"]) == ["ym_bo_chat", "ym-bo-chat", "a"]      # 그룹 app 기본 auto
+    assert Y.systemd_units(cfg.apps["b"]) == ["foo"]
+    assert Y.systemd_units(cfg.apps["c"]) == [] and Y.systemd_units(cfg.apps["d"]) == []
+
+
+def test_git_update_restarts_systemd(world, fake_systemctl):
+    cfg, tmp, marker = world
+    cfg.discover(force=True)
+    rows = {r["id"]: r for r in Y.status_all(cfg, force=True)}
+    assert rows["alpha"]["service"] == "alpha" and rows["alpha"]["service_state"] == "active"
+    assert "service" not in rows["beta"]                                            # 서비스 없음
+    w = tmp / "w_alpha"
+    (w / "VERSION").write_text("1.1.0\n")
+    sh(w, "git", "commit", "-qam", "v1.1"); sh(w, "git", "push", "-q", "origin", "main")
+    job, _ = Y.Jobs(cfg).start(cfg.apps["alpha"], wait=True)
+    assert job["ok"], job["log"]
+    assert "restart alpha" in fake_systemctl.read_text()
+    assert not marker.exists()                                                       # 플러그인 그룹 마무리(docker)는 안 돎
+    # 서비스가 없는 앱은 재시작 없이 성공
+    w = tmp / "w_beta"
+    (w / "VERSION").write_text("1.1.0\n")
+    sh(w, "git", "commit", "-qam", "v1.1"); sh(w, "git", "push", "-q", "origin", "main")
+    job, _ = Y.Jobs(cfg).start(cfg.apps["beta"], wait=True)
+    assert job["ok"] and any("재시작하지 않습니다" in x for x in job["log"])
+
+
+def test_explicit_unit_missing_fails(gitapp, fake_systemctl):
+    cfg, work, other = gitapp
+    app = cfg.apps["g"]
+    app.systemd = "nope"
+    (other / "VERSION").write_text("1.1.0\n")
+    sh(other, "git", "commit", "-qam", "v"); sh(other, "git", "push", "-q", "origin", "main")
+    job, _ = Y.Jobs(cfg).start(app, wait=True)
+    assert job["ok"] is False and any("찾지 못했습니다" in x for x in job["log"])

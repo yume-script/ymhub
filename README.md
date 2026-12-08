@@ -12,9 +12,10 @@
 
 | 그룹 | 찾는 곳 | 버전 | 업데이트 |
 |---|---|---|---|
-| **스탠드얼론** (`app`) | `YAU_HOST_<서버>_SCAN=/opt,...` 아래 git 저장소 (원격이 `YAU_SCAN_MATCH` 에 맞는 것) | `VERSION` · `<이름>/__init__.py` · `package.json` · `pyproject.toml` ... 자동 / 없으면 커밋 | `git pull --ff-only` + 앱 `POST` |
-| **북오아시스 플러그인** (`boplugin`) | `YAU_HOST_<서버>_BO_PLUGINS=<BookOasis>/data/plugins` 의 `metadata/<플러그인>/` | 플러그인 `VERSION` (`{"plugin version": ...}`) ↔ GitHub 의 `VERSION` | GitHub zip 을 받아 폴더에 덮어쓰기 (백업 후, 원래 있던 다른 파일은 남김) |
+| **스탠드얼론** (`app`) | `YAU_HOST_<서버>_SCAN=/opt,...` 아래 git 저장소 (원격이 `YAU_SCAN_MATCH` 에 맞는 것) | `VERSION` · `<이름>/__init__.py` · `package.json` · `pyproject.toml` ... 자동 / 없으면 커밋 | `git pull --ff-only` → **`systemctl restart <서비스>`** |
+| **북오아시스 플러그인** (`boplugin`) | `YAU_HOST_<서버>_BO_PLUGINS=<BookOasis 도커 볼륨>/plugins` 의 `metadata/<플러그인>/` (호스트 경로) | 플러그인 `VERSION` (`{"plugin version": ...}`) ↔ GitHub 의 `VERSION` | GitHub zip 을 받아 폴더에 덮어쓰기 (백업 후, 원래 있던 다른 파일은 남김) → **`docker restart bookoasis` 한 번** |
 
+- **systemd**: 스탠드얼론은 `YAU_GROUP_app_SYSTEMD=auto` 로 저장소 이름과 같은 서비스(`ym_bo_chat` → `ym_bo_chat.service` / `ym-bo-chat.service`)를 찾아 재시작하고, 카드에 `⚙ systemd <서비스>: active` 를 보여 줍니다. 서비스 이름이 다르면 `YAU_APP_<id>_SYSTEMD=<서비스>`, 재시작이 필요 없으면 `off`.
 - 플러그인의 원격 저장소는 plugin_board 설치 기록(`plugins/data/plugin_board/github.txt`)에서 찾고, 없으면 `YAU_BO_OWNER/<폴더>` 로 봅니다.
 - **그룹 마무리 명령** `YAU_GROUP_boplugin_POST=docker restart bookoasis` 는 플러그인을 여러 개 업데이트해도 **서버마다 끝에 한 번만** 실행합니다.
 - 화면의 그룹 제목 옆 **[업데이트 가능 n개 모두 업데이트]**, 명령줄 `update-group boplugin`, MCP `update_group` 이 같은 일을 합니다.
@@ -39,6 +40,13 @@ python3 ym_auto_updater.py serve         # http://127.0.0.1:8790/
 ```
 
 상시 실행은 `ym-auto-updater.service` (systemd) 를 참고하세요.
+
+```bash
+sudo cp ym-auto-updater.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now ym-auto-updater
+```
+
+`systemctl restart`, `docker restart`, BookOasis 플러그인 폴더(도커 볼륨) 쓰기가 필요하므로 기본 서비스 파일은 `root` 로 실행합니다.
+다른 사용자로 돌리려면 그 사용자를 `docker` 그룹에 넣고, `sudo -n systemctl restart ...` 를 비밀번호 없이 쓸 수 있게 sudoers 에 허용해 주세요.
 다른 서버를 관리하려면 이 서버에서 `ssh user@ip` 가 **비밀번호 없이** 되도록 키를 등록해 두세요 (`ssh-copy-id`).
 
 ## .env

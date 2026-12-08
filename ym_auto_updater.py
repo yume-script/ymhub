@@ -154,6 +154,7 @@ class App:
         self.repo = g("REPO")                      # owner/name (자동으로 모은 저장소)
         self.discovered = _on(g("DISCOVERED"), False)
         self.group = g("GROUP", "boplugin" if self.type == "boplugin" else "app")
+        self.systemd = g("SYSTEMD")                 # 유닛 이름 / auto (저장소 이름과 같은 서비스) / off - 비우면 그룹 설정
         if self.type in ("git", "compose", "boplugin") and not self.dir and not self.update_cmd:
             raise ValueError(f"앱 {aid}: DIR이 필요합니다")
         if self.type == "cmd" and not self.update_cmd:
@@ -162,7 +163,7 @@ class App:
     def as_dict(self):
         return {"id": self.id, "name": self.name, "type": self.type, "host": self.host.id, "host_label": self.host.label(),
                 "url": self.url, "auto": self.auto, "dir": self.dir, "repo": self.repo, "discovered": self.discovered,
-                "group": self.group}
+                "group": self.group, "systemd": self.systemd}
 
 
 class Config:
@@ -208,7 +209,8 @@ class Config:
             if not ID_RE.match(gid):
                 raise ValueError(f"그룹 이름은 영문·숫자·_ 만: {gid}")
             self.groups[gid] = {"id": gid, "name": g(f"YAU_GROUP_{gid}_NAME", default_names.get(gid, gid)),
-                                "post": g(f"YAU_GROUP_{gid}_POST"), "auto": _on(g(f"YAU_GROUP_{gid}_AUTO"), False)}
+                                "post": g(f"YAU_GROUP_{gid}_POST"), "auto": _on(g(f"YAU_GROUP_{gid}_AUTO"), False),
+                                "systemd": g(f"YAU_GROUP_{gid}_SYSTEMD", "auto" if gid == "app" else "")}
         self.static_apps = {}
         for aid in _ids(g("YAU_APPS")):
             if not ID_RE.match(aid):
@@ -216,10 +218,17 @@ class Config:
             self.static_apps[aid] = App(aid, env, self.hosts)
         for a in self.static_apps.values():
             if a.group not in self.groups:
-                self.groups[a.group] = {"id": a.group, "name": a.group, "post": "", "auto": False}
+                self.groups[a.group] = {"id": a.group, "name": a.group, "post": "", "auto": False, "systemd": ""}
+            self._fill(a)
         self.apps = dict(self.static_apps)
         self.found, self.scan_errors, self._scan_at = [], {}, 0.0
         self._scan_lock = threading.Lock()
+
+    def _fill(self, a):
+        """그룹 기본값 (SYSTEMD) - 직접 쓰는 명령(UPDATE_CMD)이 있는 앱은 건드리지 않음"""
+        if not a.systemd and not (a.type == "cmd" and a.update_cmd):
+            a.systemd = self.groups.get(a.group, {}).get("systemd", "")
+        return a
 
     def discover(self, force=False):
         """YAU_HOST_<서버>_SCAN 폴더 아래 git 저장소를 찾아 앱으로 더한다 (YAU_SCAN_SEC 동안 다시 안 찾음)"""
@@ -261,7 +270,7 @@ class Config:
                     r["skipped"] = True
                     continue
                 try:
-                    new[aid] = App(aid, env, self.hosts)
+                    new[aid] = self._fill(App(aid, env, self.hosts))
                 except ValueError as e:
                     errs[f"{r['host']}:{r['dir']}"] = str(e)
             self.apps = {**self.static_apps, **new}
@@ -511,6 +520,39 @@ def scan_all(cfg, h):
 # ---------------------------------------------------------------------------
 # 확인 (현재 / 원격)
 # ---------------------------------------------------------------------------
+SUDO_SH = 'if [ "$(id -u)" = 0 ]; then SUDO=""; else SUDO="sudo -n"; fi\n'
+
+
+def systemd_units(app):
+    """재시작할 systemd 유닛 후보 (SYSTEMD=auto 면 저장소 이름·폴더 이름에서)"""
+    v = (app.systemd or "").strip()
+    if not v or v.lower() in ("0", "off", "no", "false", "none"):
+        return []
+    if v.lower() not in ("auto", "1", "on", "yes", "true"):
+        return [re.sub(r"\.service$", "", v)]
+    out = []
+    for n in (app.repo.split("/")[-1] if app.repo else "", os.path.basename(app.dir.rstrip("/")) if app.dir else "", app.id):
+        for x in (n, n.replace("_", "-")):
+            if x and re.match(r"^[\w@.-]+$", x) and x not in out:
+                out.append(x)
+    return out
+
+
+def unit_sh(app):
+    units = " ".join(_q(u) for u in systemd_units(app))
+    return f'U=""; for u in {units}; do if systemctl cat "$u.service" >/dev/null 2>&1; then U="$u"; break; fi; done\n'
+
+
+def restart_cmd(app):
+    units = systemd_units(app)
+    auto = (app.systemd or "").strip().lower() in ("auto", "1", "on", "yes", "true")
+    miss = (f'echo "systemd 서비스가 없어 재시작하지 않습니다 (찾은 이름: {", ".join(units)})"; exit 0' if auto
+            else f'echo "systemd 서비스 {units[0]} 를 찾지 못했습니다"; exit 1')
+    return (unit_sh(app) + f'if [ -z "$U" ]; then {miss}; fi\n' + SUDO_SH
+            + 'echo "재시작: systemctl restart $U"\n$SUDO systemctl restart "$U"\nsleep 2\n'
+            + 'S=$(systemctl is-active "$U"); echo "상태: $S"; [ "$S" = active ]')
+
+
 def version_candidates(app, cfg_files=None):
     if app.version_file:
         return [app.version_file]
@@ -546,7 +588,8 @@ def check_git(app, force_fetch=True, version_files=None):
            + "echo @@DIRTY@@; git status --porcelain --untracked-files=no | head -20\n"
            + f"echo @@BEHIND@@; git rev-list --count HEAD..{_q(up)} 2>/dev/null\n"
            + vcmd
-           + (f"echo @@LVC@@; {app.version_cmd}\n" if app.version_cmd else ""))
+           + (f"echo @@LVC@@; {app.version_cmd}\n" if app.version_cmd else "")
+           + (unit_sh(app) + 'echo @@SVC@@; [ -n "$U" ] && echo "$U $(systemctl is-active "$U" 2>/dev/null)"\n' if systemd_units(app) else ""))
     rc, out, err = run(app.host, cmd, timeout=90)
     s = sections(out)
     if rc == 2 or "HEAD" not in s:
@@ -562,6 +605,8 @@ def check_git(app, force_fetch=True, version_files=None):
     res = {"ok": True, "current": cur_v or head, "latest": new_v or upc or "?", "current_patch": head, "latest_patch": upc,
            "update": bool(upc and head != upc and behind > 0), "behind": behind, "dirty": dirty, "branch": s.get("BRANCH", ""),
            "note": note}
+    if s.get("SVC"):
+        res["service"], _, res["service_state"] = s["SVC"].partition(" ")
     if not upc:
         res.update(ok=False, error="원격 추적 브랜치가 없습니다 (YAU_APP_<앱>_BRANCH를 적어 주세요)")
     return res
@@ -879,6 +924,9 @@ class Jobs:
             rc = run_stream(app.host, update_script(app, force), log, timeout=app.timeout)
             if rc != 0:
                 raise RuntimeError(f"업데이트 명령 실패 (종료 코드 {rc})")
+        if systemd_units(app) and app.type != "boplugin":
+            if run_stream(app.host, restart_cmd(app), log, timeout=300) != 0:
+                raise RuntimeError("systemd 재시작 실패 (systemctl status / journalctl -u 로 확인)")
         if group_post:
             self._group_post(app.group, app.host, log)
             self._health(app, log)
@@ -1453,7 +1501,8 @@ const BADGE={latest:['b-latest','최신 버전'],update:['b-update','업데이�
 function card(a){const st=running.includes(a.id)?'run':a.state,[cls,txt]=BADGE[st]||BADGE.error;
   const patch=a.current_patch||a.latest_patch?`현재 패치 ${esc(a.current_patch||'?')} · 원격 패치 ${esc(a.latest_patch||'?')} · ${esc(a.host_label)}`:'';
   const note=a.ok?[a.type==='git'?`${esc(a.name)} · ${esc(a.note)}`:a.type==='boplugin'?esc(a.note):patch||esc(a.host_label),a.type!=='git'&&a.type!=='boplugin'?esc(a.note):'',
-    a.dirty&&a.dirty.length?'로컬 수정: '+esc(a.dirty.join(', ')):''].filter(Boolean).join('<br>'):esc(a.error);
+    a.dirty&&a.dirty.length?'로컬 수정: '+esc(a.dirty.join(', ')):'',
+    a.service?`<span style="color:${a.service_state==='active'?'#86efac':'#fca5a5'}">⚙ systemd ${esc(a.service)}: ${esc(a.service_state||'?')}</span>`:''].filter(Boolean).join('<br>'):esc(a.error);
   const can=st==='update'||st==='dirty'||(a.ok&&a.type==='cmd'&&st!=='run'&&(!a.latest||a.latest==='?'));
   return `<div class="card"><div class="ch"><h2>${esc(a.name)}</h2><span class="badge ${cls}">${txt}</span></div>
   <div class="host">서버 · ${esc(a.host_label)}${a.dir?` · <code>${esc(a.dir)}</code>`:''}</div>
