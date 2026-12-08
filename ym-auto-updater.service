@@ -1,0 +1,18 @@
+# /etc/systemd/system/ym-auto-updater.service
+#   sudo cp ym-auto-updater.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ym-auto-updater
+[Unit]
+Description=YM HUB (ym_auto_updater) dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=deploy
+WorkingDirectory=/opt/ym_auto_updater
+ExecStart=/usr/bin/python3 /opt/ym_auto_updater/ym_auto_updater.py --env /opt/ym_auto_updater/.env serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

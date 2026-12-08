@@ -1,0 +1,114 @@
+# YM HUB (ym_auto_updater)
+
+여러 서버에 흩어진 앱(Git 저장소 / Docker Compose / 직접 명령)의 **현재 버전과 최신 버전을 한 화면에서 보고, 버튼 하나로 업데이트**합니다.
+설정은 모두 `.env` 하나, **크론은 서버(IP)별로** 관리하고, AI 클라이언트용 **MCP 서버**도 들어 있습니다.
+
+- 파이썬 표준 라이브러리만 사용 (Python 3.8+, 설치할 패키지 없음)
+- 다른 서버는 `ssh`(키 인증)로 명령을 보냄 - 원격 서버에는 아무것도 설치하지 않아도 됨
+
+## 화면
+
+| 탭 | 내용 |
+|---|---|
+| 업데이트 관리 | 앱 카드: 이름 · 서버(IP) · 현재 버전 · 최신 버전/원격 · 패치(커밋/이미지) · `최신 버전` / `업데이트 가능` / `로컬 수정 있음` / `확인 실패` 배지 · [업데이트] · [열기 ↗] |
+| 서버별 크론 | 서버(IP) 목록, 서버마다 crontab에 들어갈 줄과 지금 들어 있는 줄 비교, [이 서버 크론 넣기] |
+| 실행 기록 | 최근 업데이트 작업과 실시간 기록 |
+
+## 설치
+
+```bash
+git clone https://github.com/yume-script/ymhub.git /opt/ym_auto_updater
+cd /opt/ym_auto_updater
+cp env.example .env && chmod 600 .env   # 서버·앱 적기
+python3 ym_auto_updater.py status        # 확인
+python3 ym_auto_updater.py serve         # http://127.0.0.1:8790/
+```
+
+상시 실행은 `ym-auto-updater.service` (systemd) 를 참고하세요.
+다른 서버를 관리하려면 이 서버에서 `ssh user@ip` 가 **비밀번호 없이** 되도록 키를 등록해 두세요 (`ssh-copy-id`).
+
+## .env
+
+`env.example` 에 모든 항목과 설명이 있습니다. 요약:
+
+```ini
+YAU_HOSTS=zelits1,zelits3
+YAU_HOST_zelits3_ADDR=10.0.0.13
+YAU_HOST_zelits3_SSH=deploy@10.0.0.13      # 비우거나 local = 이 서버
+YAU_HOST_zelits3_CRON=47 4 * * *           # 이 서버 앱 자동 업데이트 시각
+YAU_HOST_zelits3_CRON_EXTRA=30 3 * * * /opt/backup.sh || 0 */6 * * * ...
+
+YAU_APPS=tgup,ymplayer
+YAU_APP_tgup_TYPE=git                       # git | compose | cmd
+YAU_APP_tgup_HOST=zelits1                   # 서버 id 또는 IP
+YAU_APP_tgup_DIR=/opt/tgup
+YAU_APP_tgup_VERSION_FILE=VERSION
+YAU_APP_tgup_POST=sudo systemctl restart tgup
+YAU_APP_tgup_AUTO=1
+```
+
+| 종류 | 현재 버전 | 최신 버전 | 업데이트 |
+|---|---|---|---|
+| `git` | `VERSION_FILE` (없으면 커밋) | `git fetch` 후 원격 브랜치의 같은 파일 | `git pull --ff-only` (로컬 수정 있으면 멈춤) + `POST` |
+| `compose` | 컨테이너 라벨 / `VERSION_CMD` / 이미지 ID | `REMOTE_VERSION_URL`+정규식 또는 `docker pull` 비교 | `docker compose pull && up -d` + `POST` |
+| `cmd` | `VERSION_CMD` | `REMOTE_VERSION_URL` / `REMOTE_VERSION_CMD` | `UPDATE_CMD` |
+
+`HEALTH_URL` 을 주면 업데이트 뒤 응답이 올 때까지 확인하고, 안 오면 실패로 기록합니다.
+디스코드 웹훅 / 텔레그램 봇을 적으면 업데이트 결과를 알려 줍니다.
+
+discord_bot_v2 같은 봇도 `TYPE=git` + `POST=sudo systemctl restart discord_bot_v2` 로 등록만 하면 관리됩니다.
+
+## 명령줄
+
+```bash
+python3 ym_auto_updater.py status [--host zelits3] [--json]
+python3 ym_auto_updater.py update tgup [--force]
+python3 ym_auto_updater.py auto [--host zelits3] [--dry-run]   # AUTO=1 앱 중 새 버전만
+python3 ym_auto_updater.py cron show|install|remove [--host zelits3]
+python3 ym_auto_updater.py mcp                                   # MCP (stdio)
+```
+
+## 서버(IP)별 크론
+
+- **자동 업데이트 줄**: 서버마다 `YAU_HOST_<id>_CRON` 시각에 `auto --host <id>` 를 실행하는 줄이 **이 관리 서버**의 crontab에 들어갑니다. 서버마다 다른 시각에 그 서버 앱만 업데이트됩니다.
+- **서버별 추가 줄**: `YAU_HOST_<id>_CRON_EXTRA` (`||` 로 구분) 는 **그 서버의 crontab**에 ssh로 들어갑니다.
+- crontab의 다른 줄은 건드리지 않고 `# >>> ym_auto_updater <tag> >>>` ~ `# <<< ... <<<` 사이만 바꿉니다.
+- `.env` 를 고친 뒤 `cron install` 또는 화면의 [이 서버 크론 넣기] 로 반영합니다. `cron remove` 는 표시된 줄만 지웁니다.
+
+## MCP
+
+도구: `list_apps`, `check_app`, `list_hosts`, `cron_status`, `job_log`
+`YAU_MCP_ALLOW_UPDATE=1` 이면 추가: `update_app`, `cron_install`
+
+**stdio** (Claude Desktop / Claude Code 등):
+
+```json
+{
+  "mcpServers": {
+    "ymhub": {
+      "command": "python3",
+      "args": ["/opt/ym_auto_updater/ym_auto_updater.py", "--env", "/opt/ym_auto_updater/.env", "mcp"]
+    }
+  }
+}
+```
+
+```bash
+claude mcp add ymhub -- python3 /opt/ym_auto_updater/ym_auto_updater.py --env /opt/ym_auto_updater/.env mcp
+```
+
+**HTTP**: `serve` 중이면 `POST /mcp` (JSON-RPC). `YAU_MCP_TOKEN` 을 정하면 `Authorization: Bearer <토큰>` 으로, 없으면 웹 로그인과 같은 Basic 인증.
+
+## 보안
+
+- 기본은 `127.0.0.1` 에만 엽니다. 바깥에 열 때는 `YAU_PASSWORD` 가 없으면 실행을 거부합니다 (`YAU_ALLOW_NOAUTH=1` 로만 무시).
+- 화면의 POST 요청은 `X-YAU: 1` 헤더가 있어야 받습니다 (다른 사이트의 폼 전송 차단).
+- `.env` 에는 비밀번호·토큰이 들어가므로 `chmod 600`, 저장소에 올리지 마세요 (`.gitignore` 에 있음).
+- `.env` 의 명령(`POST`, `UPDATE_CMD` 등)은 그대로 셸에서 실행됩니다. `.env` 를 고칠 수 있는 사람 = 서버 명령을 실행할 수 있는 사람입니다.
+- MCP의 바꾸는 도구는 기본으로 꺼져 있습니다.
+
+## 테스트
+
+```bash
+python3 -m pytest -q
+```
