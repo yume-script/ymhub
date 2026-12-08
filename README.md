@@ -6,11 +6,25 @@
 - 파이썬 표준 라이브러리만 사용 (Python 3.8+, 설치할 패키지 없음)
 - 다른 서버는 `ssh`(키 인증)로 명령을 보냄 - 원격 서버에는 아무것도 설치하지 않아도 됨
 
+## 서버의 GitHub 저장소 자동으로 모으기
+
+`.env` 에 앱을 하나하나 적지 않아도 됩니다. 서버마다 폴더만 알려 주면 그 아래를 찾아 **두 그룹으로 나눠** 보여 줍니다.
+
+| 그룹 | 찾는 곳 | 버전 | 업데이트 |
+|---|---|---|---|
+| **스탠드얼론** (`app`) | `YAU_HOST_<서버>_SCAN=/opt,...` 아래 git 저장소 (원격이 `YAU_SCAN_MATCH` 에 맞는 것) | `VERSION` · `<이름>/__init__.py` · `package.json` · `pyproject.toml` ... 자동 / 없으면 커밋 | `git pull --ff-only` + 앱 `POST` |
+| **북오아시스 플러그인** (`boplugin`) | `YAU_HOST_<서버>_BO_PLUGINS=<BookOasis>/data/plugins` 의 `metadata/<플러그인>/` | 플러그인 `VERSION` (`{"plugin version": ...}`) ↔ GitHub 의 `VERSION` | GitHub zip 을 받아 폴더에 덮어쓰기 (백업 후, 원래 있던 다른 파일은 남김) |
+
+- 플러그인의 원격 저장소는 plugin_board 설치 기록(`plugins/data/plugin_board/github.txt`)에서 찾고, 없으면 `YAU_BO_OWNER/<폴더>` 로 봅니다.
+- **그룹 마무리 명령** `YAU_GROUP_boplugin_POST=docker restart bookoasis` 는 플러그인을 여러 개 업데이트해도 **서버마다 끝에 한 번만** 실행합니다.
+- 화면의 그룹 제목 옆 **[업데이트 가능 n개 모두 업데이트]**, 명령줄 `update-group boplugin`, MCP `update_group` 이 같은 일을 합니다.
+- 자동으로 찾은 앱도 `YAU_APP_<id>_POST`, `_AUTO`, `_NAME` 등으로 설정을 더하거나 `_SKIP=1` 로 숨길 수 있습니다. id 는 `python3 ym_auto_updater.py discover` 로 확인합니다.
+
 ## 화면
 
 | 탭 | 내용 |
 |---|---|
-| 업데이트 관리 | 앱 카드: 이름 · 서버(IP) · 현재 버전 · 최신 버전/원격 · 패치(커밋/이미지) · `최신 버전` / `업데이트 가능` / `로컬 수정 있음` / `확인 실패` 배지 · [업데이트] · [열기 ↗] |
+| 업데이트 관리 | 그룹(스탠드얼론 / 북오아시스 플러그인)별 묶음 · 검색 · "업데이트 가능만" · 그룹 일괄 업데이트. 앱 카드: 이름 · 서버(IP) · 현재 버전 · 최신 버전/원격 · 패치(커밋/이미지) · `최신 버전` / `업데이트 가능` / `로컬 수정 있음` / `확인 실패` 배지 · [업데이트] · [열기 ↗] |
 | 서버별 크론 | 서버(IP) 목록, 서버마다 crontab에 들어갈 줄과 지금 들어 있는 줄 비교, [이 서버 크론 넣기] |
 | 실행 기록 | 최근 업데이트 작업과 실시간 기록 |
 
@@ -52,6 +66,7 @@ YAU_APP_tgup_AUTO=1
 | `git` | `VERSION_FILE` (없으면 커밋) | `git fetch` 후 원격 브랜치의 같은 파일 | `git pull --ff-only` (로컬 수정 있으면 멈춤) + `POST` |
 | `compose` | 컨테이너 라벨 / `VERSION_CMD` / 이미지 ID | `REMOTE_VERSION_URL`+정규식 또는 `docker pull` 비교 | `docker compose pull && up -d` + `POST` |
 | `cmd` | `VERSION_CMD` | `REMOTE_VERSION_URL` / `REMOTE_VERSION_CMD` | `UPDATE_CMD` |
+| `boplugin` | 플러그인 폴더의 `VERSION` | GitHub `VERSION` (비공개는 `YAU_GITHUB_TOKEN`) | zip 받아 덮어쓰기 + `POST` + 그룹 마무리 |
 
 `HEALTH_URL` 을 주면 업데이트 뒤 응답이 올 때까지 확인하고, 안 오면 실패로 기록합니다.
 디스코드 웹훅 / 텔레그램 봇을 적으면 업데이트 결과를 알려 줍니다.
@@ -63,6 +78,8 @@ discord_bot_v2 같은 봇도 `TYPE=git` + `POST=sudo systemctl restart discord_b
 ```bash
 python3 ym_auto_updater.py status [--host zelits3] [--json]
 python3 ym_auto_updater.py update tgup [--force]
+python3 ym_auto_updater.py update-group boplugin [--host zelits1]   # 그룹 일괄 (마무리 명령 한 번)
+python3 ym_auto_updater.py discover                              # 자동으로 찾은 저장소·플러그인
 python3 ym_auto_updater.py auto [--host zelits3] [--dry-run]   # AUTO=1 앱 중 새 버전만
 python3 ym_auto_updater.py cron show|install|remove [--host zelits3]
 python3 ym_auto_updater.py mcp                                   # MCP (stdio)
@@ -77,8 +94,8 @@ python3 ym_auto_updater.py mcp                                   # MCP (stdio)
 
 ## MCP
 
-도구: `list_apps`, `check_app`, `list_hosts`, `cron_status`, `job_log`
-`YAU_MCP_ALLOW_UPDATE=1` 이면 추가: `update_app`, `cron_install`
+도구: `list_apps` (group·state 로 거르기), `check_app`, `list_hosts`, `cron_status`, `job_log`
+`YAU_MCP_ALLOW_UPDATE=1` 이면 추가: `update_app`, `update_group`, `cron_install`
 
 **stdio** (Claude Desktop / Claude Code 등):
 

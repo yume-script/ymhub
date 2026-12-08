@@ -14,20 +14,24 @@ from __future__ import annotations
 import argparse
 import base64
 import hmac
+import io
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import tarfile
 import threading
 import time
+import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -92,6 +96,9 @@ class Host:
         self.key = g("SSH_KEY")
         self.cron = g("CRON")                     # 이 서버 앱 자동 업데이트 시각 (크론 5칸) - 비우면 자동 안 함
         self.cron_extra = [x.strip() for x in g("CRON_EXTRA").split("||") if x.strip()]   # 그 서버 crontab에 넣을 줄들
+        self.scan = [x.strip() for x in g("SCAN").split(",") if x.strip()]   # 이 폴더들 아래 git 저장소를 자동으로 모음
+        self.scan_auto = _on(g("SCAN_AUTO"), False)  # 자동으로 모은 앱의 AUTO 기본값
+        self.bo_plugins = [x.strip() for x in g("BO_PLUGINS").split(",") if x.strip()]   # BookOasis plugins 폴더 (플러그인 자동 수집)
 
     @property
     def remote(self):
@@ -102,11 +109,12 @@ class Host:
 
     def as_dict(self):
         return {"id": self.id, "name": self.name, "addr": self.addr, "ssh": self.ssh, "remote": self.remote,
-                "cron": self.cron, "cron_extra": self.cron_extra}
+                "cron": self.cron, "cron_extra": self.cron_extra, "scan": self.scan,
+                "bo_plugins": self.bo_plugins}
 
 
 class App:
-    TYPES = ("git", "compose", "cmd")
+    TYPES = ("git", "compose", "cmd", "boplugin")
 
     def __init__(self, aid, env, hosts):
         g = lambda k, d="": env.get(f"YAU_APP_{aid}_{k}", d).strip()
@@ -116,7 +124,7 @@ class App:
         if self.type == "docker":
             self.type = "compose"
         if self.type not in self.TYPES:
-            raise ValueError(f"앱 {aid}: TYPE은 git / compose / cmd 중 하나 ({self.type})")
+            raise ValueError(f"앱 {aid}: TYPE은 git / compose / cmd / boplugin 중 하나 ({self.type})")
         hid = g("HOST")
         self.host = hosts.get(hid) or next((h for h in hosts.values() if hid and h.addr == hid), None)
         if hid and not self.host:
@@ -143,14 +151,18 @@ class App:
         self.url = g("URL")
         self.auto = _on(g("AUTO"), False)
         self.timeout = int(g("TIMEOUT", "1800") or 1800)
-        if self.type in ("git", "compose") and not self.dir and not self.update_cmd:
+        self.repo = g("REPO")                      # owner/name (자동으로 모은 저장소)
+        self.discovered = _on(g("DISCOVERED"), False)
+        self.group = g("GROUP", "boplugin" if self.type == "boplugin" else "app")
+        if self.type in ("git", "compose", "boplugin") and not self.dir and not self.update_cmd:
             raise ValueError(f"앱 {aid}: DIR이 필요합니다")
         if self.type == "cmd" and not self.update_cmd:
             raise ValueError(f"앱 {aid}: TYPE=cmd는 UPDATE_CMD가 필요합니다")
 
     def as_dict(self):
         return {"id": self.id, "name": self.name, "type": self.type, "host": self.host.id, "host_label": self.host.label(),
-                "url": self.url, "auto": self.auto}
+                "url": self.url, "auto": self.auto, "dir": self.dir, "repo": self.repo, "discovered": self.discovered,
+                "group": self.group}
 
 
 class Config:
@@ -178,14 +190,89 @@ class Config:
             if not ID_RE.match(hid):
                 raise ValueError(f"서버 이름은 영문·숫자·_ 만: {hid}")
             self.hosts[hid] = Host(hid, env)
-        self.apps = {}
+        self.scan_depth = int(g("YAU_SCAN_DEPTH", "4") or 4)
+        self.scan_match = g("YAU_SCAN_MATCH", r"github\.com")
+        self.scan_exclude = g("YAU_SCAN_EXCLUDE", r"/(node_modules|\.cache|site-packages|\.venv|venv|\.local|\.cargo|go/pkg)/")
+        self.scan_sec = int(g("YAU_SCAN_SEC", "600") or 600)
+        self.version_files = _ids(g("YAU_VERSION_FILES", "VERSION,version.txt,{name}/__init__.py,{name}/version.py,src/{name}/__init__.py,"
+                                                         "package.json,pyproject.toml,info.yaml,plugin.json,manifest.json,setup.py,__init__.py"))
+        self.github_token = g("YAU_GITHUB_TOKEN")
+        self.bo_owner = g("YAU_BO_OWNER")
+        self.bo_version_url = g("YAU_BO_VERSION_URL", "https://raw.githubusercontent.com/{repo}/HEAD/VERSION")
+        self.bo_zip_url = g("YAU_BO_ZIP_URL", "")
+        default_names = {"app": "스탠드얼론", "boplugin": "북오아시스 플러그인"}
+        self.groups = {}
+        for gid in _ids(g("YAU_GROUPS", "app,boplugin")) + ["app", "boplugin"]:
+            if gid in self.groups:
+                continue
+            if not ID_RE.match(gid):
+                raise ValueError(f"그룹 이름은 영문·숫자·_ 만: {gid}")
+            self.groups[gid] = {"id": gid, "name": g(f"YAU_GROUP_{gid}_NAME", default_names.get(gid, gid)),
+                                "post": g(f"YAU_GROUP_{gid}_POST"), "auto": _on(g(f"YAU_GROUP_{gid}_AUTO"), False)}
+        self.static_apps = {}
         for aid in _ids(g("YAU_APPS")):
             if not ID_RE.match(aid):
                 raise ValueError(f"앱 이름은 영문·숫자·_ 만: {aid}")
-            self.apps[aid] = App(aid, env, self.hosts)
+            self.static_apps[aid] = App(aid, env, self.hosts)
+        for a in self.static_apps.values():
+            if a.group not in self.groups:
+                self.groups[a.group] = {"id": a.group, "name": a.group, "post": "", "auto": False}
+        self.apps = dict(self.static_apps)
+        self.found, self.scan_errors, self._scan_at = [], {}, 0.0
+        self._scan_lock = threading.Lock()
+
+    def discover(self, force=False):
+        """YAU_HOST_<서버>_SCAN 폴더 아래 git 저장소를 찾아 앱으로 더한다 (YAU_SCAN_SEC 동안 다시 안 찾음)"""
+        hosts = [h for h in self.hosts.values() if h.scan or h.bo_plugins]
+        if not hosts:
+            return []
+        with self._scan_lock:
+            if not force and self._scan_at and time.time() - self._scan_at < self.scan_sec:
+                return self.found
+            found, errs = [], {}
+            with ThreadPoolExecutor(max_workers=min(8, len(hosts))) as ex:
+                for h, res in zip(hosts, ex.map(lambda h: _try(scan_all, self, h), hosts)):
+                    if isinstance(res, Exception):
+                        errs[h.id] = str(res)
+                    else:
+                        found += res
+            taken = {(a.host.id, os.path.normpath(a.dir)) for a in self.static_apps.values() if a.dir}
+            names = {}
+            for r in found:
+                names[r["base"]] = names.get(r["base"], 0) + 1
+            new = {}
+            for r in found:
+                if (r["host"], os.path.normpath(r["dir"])) in taken:
+                    r["id"] = next(a.id for a in self.static_apps.values() if a.dir and a.host.id == r["host"]
+                                   and os.path.normpath(a.dir) == os.path.normpath(r["dir"]))
+                    continue
+                aid = r["base"] if names[r["base"]] == 1 and r["base"] not in self.static_apps else f"{r['host']}_{r['base']}"
+                n = 2
+                while aid in new or aid in self.static_apps:
+                    aid, n = f"{r['host']}_{r['base']}_{n}", n + 1
+                r["id"] = aid
+                pre = f"YAU_APP_{aid}_"
+                grp = self.groups.get(r["group"], {})
+                env = {pre + "TYPE": r["type"], pre + "GROUP": r["group"], pre + "HOST": r["host"], pre + "DIR": r["dir"],
+                       pre + "NAME": r["name"], pre + "URL": r["web"], pre + "REPO": r["repo"], pre + "DISCOVERED": "1",
+                       pre + "AUTO": "1" if (self.hosts[r["host"]].scan_auto or grp.get("auto")) else "0"}
+                env.update({k: v for k, v in self.env.items() if k.startswith(pre)})   # .env 의 YAU_APP_<id>_* 로 덮어쓰기
+                if _on(env.get(pre + "SKIP"), False):
+                    r["skipped"] = True
+                    continue
+                try:
+                    new[aid] = App(aid, env, self.hosts)
+                except ValueError as e:
+                    errs[f"{r['host']}:{r['dir']}"] = str(e)
+            self.apps = {**self.static_apps, **new}
+            self.found, self.scan_errors, self._scan_at = found, errs, time.time()
+            return found
 
     def app(self, aid):
         a = self.apps.get(aid) or next((x for x in self.apps.values() if x.name == aid), None)
+        if not a and any(h.scan or h.bo_plugins for h in self.hosts.values()):
+            self.discover()
+            a = self.apps.get(aid) or next((x for x in self.apps.values() if x.name == aid), None)
         if not a:
             raise KeyError(f"앱 {aid}가 없습니다 (있는 앱: {', '.join(self.apps) or '없음'})")
         return a
@@ -202,7 +289,8 @@ class Config:
 # ---------------------------------------------------------------------------
 def argv_for(host, cmd):
     if host and host.remote:
-        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new", "-p", str(host.port)]
+        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/yau-ssh-%C", "-o", "ControlPersist=60", "-p", str(host.port)]
         if host.key:
             argv += ["-i", host.key]
         return argv + [host.ssh, "bash -lc " + shlex.quote(cmd)]
@@ -218,6 +306,17 @@ def run(host, cmd, timeout=120, stdin=None):
         return 124, "", f"시간 초과 ({timeout}초)"
     except FileNotFoundError as e:
         return 127, "", str(e)
+
+
+def run_bytes(host, cmd, data, timeout=300):
+    """stdin 으로 바이트(tar 등)를 넘긴다 → (종료 코드, 출력)"""
+    try:
+        p = subprocess.run(argv_for(host, cmd), input=data, capture_output=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return 124, f"시간 초과 ({timeout}초)"
+    except FileNotFoundError as e:
+        return 127, str(e)
 
 
 def run_stream(host, cmd, on_line, timeout=1800):
@@ -273,8 +372,18 @@ def extract_version(text, regex=""):
         elif isinstance(data, (str, int, float)):
             return str(data)
     except ValueError:
-        pass
+        if text.startswith('"'):
+            try:
+                data = json.loads("{" + text.rstrip(",") + "}")
+                for k, v in data.items():
+                    if "version" in k.lower() and isinstance(v, (str, int, float)):
+                        return str(v).strip()
+            except ValueError:
+                pass
     m = re.search(r"""^\s*(?:__version__|version|VERSION)\s*[:=]\s*["']([^"']+)["']""", text, re.M)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"^\s*(?:__version__|version|VERSION)\s*[:=]\s*v?([0-9][\w.+-]*)\s*$", text, re.M)
     if m:
         return m.group(1).strip()
     first = text.splitlines()[0].strip()
@@ -290,30 +399,153 @@ def vkey(v):
     return nums, pre_key
 
 
-def http_get(url, timeout=15):
-    req = urllib.request.Request(url, headers={"User-Agent": f"ym_auto_updater/{__version__}"})
+def http_get(url, timeout=15, token="", raw=False, limit=512 * 1024):
+    headers = {"User-Agent": f"ym_auto_updater/{__version__}"}
+    if token and re.match(r"^https://(api\.github\.com|raw\.githubusercontent\.com|codeload\.github\.com)/", url):
+        headers["Authorization"] = f"token {token}"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:   # noqa: S310 (관리자가 .env에 적은 주소)
-        return r.read(512 * 1024).decode("utf-8", "replace")
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"응답이 너무 큽니다 ({limit // 1024}KB 넘음)")
+    return data if raw else data.decode("utf-8", "replace")
 
 
 def _q(s):
     return shlex.quote(s)
 
 
+def _try(fn, *a):
+    try:
+        return fn(*a)
+    except Exception as e:
+        return e
+
+
+# 다른 사용자 소유 저장소도 읽게 (git 2.35.2+ 의 dubious ownership). 옛 git은 무시한다
+GIT_ENV = "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' GIT_TERMINAL_PROMPT=0\n"
+
+
+def parse_remote(url):
+    """git 원격 주소 → (owner/name, 웹 주소, 표시용 주소 - 토큰 제거)"""
+    clean = re.sub(r"(//)[^@/]+@", r"\1", url.strip())
+    m = re.search(r"[/:]([^/:]+)/([^/]+?)(?:\.git)?/?$", clean)
+    repo = f"{m.group(1)}/{m.group(2)}" if m else ""
+    host = re.search(r"(?:@|//)([^/:@]+)[:/]", clean)
+    web = f"https://{host.group(1)}/{repo}" if repo and host and "." in host.group(1) else ""
+    return repo, web, clean
+
+
+def scan_host(cfg, h):
+    """그 서버의 SCAN 폴더 아래 git 저장소 → [{host, dir, url, repo, name, web, base}]"""
+    roots = " ".join(_q(x) for x in h.scan)
+    cmd = (GIT_ENV + f"find {roots} -maxdepth {int(cfg.scan_depth)} -name .git -prune 2>/dev/null | sort | while read -r g; do "
+           'd="${g%/.git}"; u=$(git -C "$d" config --get remote.origin.url 2>/dev/null); '
+           'printf "%s\t%s\n" "$d" "$u"; done')
+    rc, out, err = run(h, cmd, timeout=120)
+    if rc != 0 and not out.strip():
+        raise RuntimeError((err or f"종료 코드 {rc}").strip()[-300:])
+    res = []
+    for line in out.splitlines():
+        d, _, url = line.partition("\t")
+        if not d or not url.strip():
+            continue
+        if cfg.scan_match and not re.search(cfg.scan_match, url):
+            continue
+        if cfg.scan_exclude and re.search(cfg.scan_exclude, d + "/"):
+            continue
+        repo, web, clean = parse_remote(url)
+        name = repo.split("/")[-1] if repo else os.path.basename(d)
+        res.append({"host": h.id, "dir": d, "url": clean, "repo": repo, "name": name, "web": web, "type": "git", "group": "app",
+                    "base": re.sub(r"\W", "_", name) or "repo"})
+    return res
+
+
+def scan_bo(cfg, h):
+    """BookOasis plugins 폴더 → 설치된 플러그인 [{...type: boplugin}]
+    plugins/metadata/<폴더>/ 에 VERSION 또는 <폴더>.py 가 있으면 플러그인.
+    원격 저장소: plugins/data/plugin_board/github.txt (plugin_board 설치 기록) → 없으면 YAU_BO_OWNER/<폴더>"""
+    cmd = ""
+    for root in h.bo_plugins:
+        cmd += (f'R={_q(root.rstrip("/"))}; M="$R"; [ -d "$R/metadata" ] && M="$R/metadata"\n'
+                'echo "@@ROOT@@ $M"\n'
+                'REG="$(dirname "$M")/data/plugin_board/github.txt"; [ -f "$REG" ] && sed "s/^/@@REG@@ /" "$REG"\n'
+                'for d in "$M"/*/; do d="${d%/}"; n="${d##*/}"; case "$n" in _*|.*|__pycache__) continue;; esac; '
+                'if [ -f "$d/VERSION" ] || [ -f "$d/$n.py" ]; then echo "@@PLUGIN@@ $d"; fi; done\n')
+    rc, out, err = run(h, cmd, timeout=60)
+    if rc != 0 and "@@" not in out:
+        raise RuntimeError((err or f"종료 코드 {rc}").strip()[-300:])
+    reg, dirs, roots = {}, [], []
+    for line in out.splitlines():
+        if line.startswith("@@ROOT@@ "):
+            roots.append(line[9:].strip())
+        elif line.startswith("@@REG@@ "):
+            pid, _, url = line[8:].strip().partition("\t")
+            if url.strip():
+                reg[pid.strip()] = url.strip()
+            elif re.match(r"^(https?://|git@)", pid):
+                r_, _w, _c = parse_remote(pid)
+                if r_:
+                    reg.setdefault(r_.split("/")[-1], pid)
+        elif line.startswith("@@PLUGIN@@ "):
+            dirs.append(line[11:].strip())
+    res = []
+    for d in dirs:
+        folder = os.path.basename(d)
+        url = reg.get(folder, "")
+        repo, web, clean = parse_remote(url) if url else ("", "", "")
+        if not repo and cfg.bo_owner:
+            repo, web, clean = f"{cfg.bo_owner}/{folder}", f"https://github.com/{cfg.bo_owner}/{folder}", ""
+        res.append({"host": h.id, "dir": d, "url": clean, "repo": repo, "name": folder, "web": web, "type": "boplugin",
+                    "group": "boplugin", "base": "bo_" + (re.sub(r"\W", "_", folder) or "plugin"), "roots": roots})
+    return res
+
+
+def scan_all(cfg, h):
+    bo = scan_bo(cfg, h) if h.bo_plugins else []
+    roots = {r.rstrip("/") + "/" for x in bo for r in x["roots"]} | {p.rstrip("/") + "/" for p in h.bo_plugins}
+    git = [r for r in (scan_host(cfg, h) if h.scan else []) if not any((r["dir"] + "/").startswith(x) for x in roots)]
+    return git + bo
+
+
 # ---------------------------------------------------------------------------
 # 확인 (현재 / 원격)
 # ---------------------------------------------------------------------------
-def check_git(app, force_fetch=True):
+def version_candidates(app, cfg_files=None):
+    if app.version_file:
+        return [app.version_file]
+    names = []
+    for n in (app.repo.split("/")[-1] if app.repo else "", os.path.basename(app.dir.rstrip("/")), app.name):
+        n = (n or "").strip()
+        for v in (n, n.replace("-", "_")):
+            if v and re.match(r"^[\w.-]+$", v) and v not in names:
+                names.append(v)
+    out = []
+    for f in cfg_files or DEFAULT_VERSION_FILES:
+        for c in ([f.replace("{name}", n) for n in names] if "{name}" in f else [f]):
+            if c not in out:
+                out.append(c)
+    return out
+
+
+DEFAULT_VERSION_FILES = ["VERSION", "version.txt", "{name}/__init__.py", "{name}/version.py", "src/{name}/__init__.py",
+                         "package.json", "pyproject.toml", "info.yaml", "plugin.json", "manifest.json", "setup.py", "__init__.py"]
+
+
+def check_git(app, force_fetch=True, version_files=None):
     up = f"{app.remote_name}/{app.branch}" if app.branch else "@{u}"
-    vf = app.version_file
-    cmd = (f"cd {_q(app.dir)} || exit 2\n"
+    cands = " ".join(_q(c) for c in version_candidates(app, version_files))
+    vcmd = (f'VF=""; for f in {cands}; do if [ -f "$f" ]; then VF="$f"; break; fi; done\n'
+            'echo @@VF@@; echo "$VF"\n'
+            f'if [ -n "$VF" ]; then echo @@LV@@; head -c 65536 "$VF"; echo; echo @@RV@@; git show {_q(up)}:"$VF" 2>/dev/null | head -c 65536; echo; fi\n')
+    cmd = (GIT_ENV + f"cd {_q(app.dir)} || exit 2\n"
            + (f"git fetch -q {_q(app.remote_name)} 2>&1 | tail -3\n" if force_fetch else "")
            + "echo @@HEAD@@; git rev-parse --short HEAD\n"
            + f"echo @@UP@@; git rev-parse --short {_q(up)} 2>/dev/null\n"
            + "echo @@BRANCH@@; git rev-parse --abbrev-ref HEAD\n"
            + "echo @@DIRTY@@; git status --porcelain --untracked-files=no | head -20\n"
            + f"echo @@BEHIND@@; git rev-list --count HEAD..{_q(up)} 2>/dev/null\n"
-           + (f"echo @@LV@@; cat {_q(vf)} 2>/dev/null\necho @@RV@@; git show {_q(up + ':' + vf)} 2>/dev/null\n" if vf else "")
+           + vcmd
            + (f"echo @@LVC@@; {app.version_cmd}\n" if app.version_cmd else ""))
     rc, out, err = run(app.host, cmd, timeout=90)
     s = sections(out)
@@ -326,7 +558,7 @@ def check_git(app, force_fetch=True):
         new_v = remote_version(app) or new_v
     dirty = [x for x in s.get("DIRTY", "").splitlines() if x.strip()]
     behind = int(s.get("BEHIND") or 0) if (s.get("BEHIND") or "").isdigit() else 0
-    note = f"Git {head or '?'} / {upc or '?'}"
+    note = f"Git {head or '?'} / {upc or '?'}" + (f" · {behind}커밋 뒤" if behind else "") + (f" · {s['VF']}" if s.get("VF") else "")
     res = {"ok": True, "current": cur_v or head, "latest": new_v or upc or "?", "current_patch": head, "latest_patch": upc,
            "update": bool(upc and head != upc and behind > 0), "behind": behind, "dirty": dirty, "branch": s.get("BRANCH", ""),
            "note": note}
@@ -406,11 +638,48 @@ def remote_version(app):
     return ""
 
 
-def check_app(app, fetch=True):
+def bo_version_url(cfg, app):
+    return (cfg.bo_version_url if cfg else "https://raw.githubusercontent.com/{repo}/HEAD/VERSION").format(
+        repo=app.repo, name=app.repo.split("/")[-1], folder=os.path.basename(app.dir))
+
+
+def bo_zip_url(cfg, app):
+    tpl = cfg.bo_zip_url if cfg and cfg.bo_zip_url else (
+        "https://api.github.com/repos/{repo}/zipball" if cfg and cfg.github_token else "https://codeload.github.com/{repo}/zip/HEAD")
+    return tpl.format(repo=app.repo, name=app.repo.split("/")[-1], folder=os.path.basename(app.dir))
+
+
+def check_boplugin(app, cfg=None):
+    vf = app.dir.rstrip("/") + "/VERSION"
+    rc, out, err = run(app.host, f"[ -d {_q(app.dir)} ] || exit 2; cat {_q(vf)} 2>/dev/null; true", timeout=30)
+    if rc != 0:
+        return {"ok": False, "error": (err or "").strip()[-300:] or f"플러그인 폴더가 없습니다: {app.dir}"}
+    cur = extract_version(out, app.version_regex)
+    res = {"ok": True, "current": cur or "?", "latest": "?", "current_patch": "", "latest_patch": "", "update": False,
+           "note": f"VERSION · {app.repo}" if app.repo else "VERSION"}
+    if not app.repo:
+        res["note"] = f"원격 저장소를 모릅니다 (YAU_APP_{app.id}_REPO=owner/이름 또는 YAU_BO_OWNER)"
+        return res
+    try:
+        if app.remote_version_url or app.remote_version_cmd:
+            new = remote_version(app)
+        else:
+            new = extract_version(http_get(bo_version_url(cfg, app), token=cfg.github_token if cfg else ""), app.version_regex)
+    except Exception as e:
+        return {**res, "ok": False, "error": f"원격 VERSION을 읽지 못했습니다 ({app.repo}): {e}"}
+    res["latest"] = new or "?"
+    res["update"] = bool(cur and new and vkey(new) > vkey(cur))
+    return res
+
+
+def check_app(app, fetch=True, cfg=None):
     t0 = time.time()
+    version_files = cfg.version_files if cfg else None
     try:
         if app.type == "git":
-            res = check_git(app, fetch)
+            res = check_git(app, fetch, version_files)
+        elif app.type == "boplugin":
+            res = check_boplugin(app, cfg)
         elif app.type == "compose":
             res = check_compose(app)
         else:
@@ -429,7 +698,7 @@ def check_app(app, fetch=True):
 # ---------------------------------------------------------------------------
 def update_script(app, force=False):
     """앱을 업데이트하는 셸 명령 (한 덩어리로 그 서버에서)"""
-    parts = ["set -e"]
+    parts = [GIT_ENV.strip(), "set -e"]
     if app.pre:
         parts.append(app.pre)
     if app.update_cmd:
@@ -457,6 +726,66 @@ def update_script(app, force=False):
     return "\n".join(parts)
 
 
+BO_SKIP = re.compile(r"(^|/)(\.git|\.github|tests?|__pycache__)(/|$)|\.pyc$|^\.gitignore$")
+
+
+def zip_to_tar(data, folder=""):
+    """GitHub zip → 맨 위 폴더를 뺀 tar.gz 바이트. 플러그인 소스가 아니면 오류"""
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    names = [n for n in zf.namelist() if not n.endswith("/")]
+    tops = {n.split("/", 1)[0] for n in zf.namelist()}
+    strip = (tops.pop() + "/") if len(tops) == 1 and all("/" in n for n in names) else ""
+    files = []
+    for n in names:
+        rel = n[len(strip):]
+        parts = rel.split("/")
+        if not rel or rel.startswith("/") or ".." in parts or BO_SKIP.search(rel):
+            continue
+        files.append((n, rel))
+    rels = {r for _n, r in files}
+    if "VERSION" not in rels and not (folder and f"{folder}.py" in rels) and not any("/" not in r and r.endswith(".py") for r in rels):
+        raise RuntimeError("받은 소스에 VERSION 이나 .py 가 없어 BookOasis 플러그인으로 보이지 않습니다")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for n, rel in files:
+            body = zf.read(n)
+            ti = tarfile.TarInfo(rel)
+            ti.size = len(body)
+            ti.mtime = int(time.time())
+            ti.mode = 0o755 if (zf.getinfo(n).external_attr >> 16) & 0o111 else 0o644
+            tf.addfile(ti, io.BytesIO(body))
+    return buf.getvalue(), len(files)
+
+
+def bo_update(app, cfg, log):
+    """BookOasis 플러그인: GitHub zip 을 받아 → 그 서버에서 폴더를 백업하고 → 덮어쓴다 (지워진 파일은 남겨 둔다)"""
+    if not app.repo:
+        raise RuntimeError(f"원격 저장소를 모릅니다 (YAU_APP_{app.id}_REPO=owner/이름)")
+    url = bo_zip_url(cfg, app)
+    log(f"받는 중: {url}")
+    try:
+        data = http_get(url, timeout=180, token=cfg.github_token, raw=True, limit=200 * 1024 * 1024)
+    except urllib.error.HTTPError as e:
+        hint = (" - 비공개 저장소면 YAU_GITHUB_TOKEN 을 넣어 주세요" if e.code in (401, 403, 404) and not cfg.github_token
+                else " - 토큰 권한(contents:read)과 저장소 이름을 확인해 주세요" if e.code in (401, 403, 404) else "")
+        raise RuntimeError(f"소스를 받지 못했습니다 (HTTP {e.code}){hint}") from None
+    folder = os.path.basename(app.dir.rstrip("/"))
+    tarb, n = zip_to_tar(data, folder)
+    log(f"소스 {n}개 파일 ({len(data) // 1024}KB)")
+    parent = os.path.dirname(app.dir.rstrip("/"))
+    bdir = os.path.join(os.path.dirname(parent), "data", "ym_auto_updater", "backup")
+    bfile = f"{bdir}/{folder}-{datetime.now():%Y%m%d-%H%M%S}.tar.gz"
+    cmd = (f"set -e\n[ -d {_q(app.dir)} ] || {{ echo '플러그인 폴더가 없습니다'; exit 2; }}\n"
+           f"mkdir -p {_q(bdir)}\ntar -czf {_q(bfile)} -C {_q(parent)} {_q(folder)}\necho '백업: {bfile}'\n"
+           f"ls -1t {_q(bdir)}/{_q(folder)}-*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm -f\n"
+           f"tar -xzf - --no-same-owner -C {_q(app.dir)}\necho '새 파일로 덮어썼습니다'")
+    rc, out = run_bytes(app.host, cmd, tarb, timeout=app.timeout)
+    for line in out.splitlines():
+        log(line)
+    if rc != 0:
+        raise RuntimeError(f"플러그인 파일을 바꾸지 못했습니다 (종료 코드 {rc})")
+
+
 def wait_health(url, seconds=90):
     end = time.time() + seconds
     last = ""
@@ -480,55 +809,136 @@ class Jobs:
         self.running = {}   # app id → job
         self.seq = 0
 
-    def start(self, app, by="web", force=False, wait=False):
-        with self.lock:
-            if app.id in self.running:
-                return self.running[app.id], False
-            self.seq += 1
-            job = {"id": f"{int(time.time())}-{self.seq}", "app": app.id, "name": app.name, "host": app.host.label(), "by": by,
-                   "state": "running", "started": time.time(), "ended": None, "log": [], "before": "", "after": "", "ok": None}
-            self.items.insert(0, job)
-            del self.items[50:]
-            self.running[app.id] = job
-        t = threading.Thread(target=self._run, args=(app, job, force), daemon=True)
+    def _new(self, apps, name, host, by):
+        self.seq += 1
+        job = {"id": f"{int(time.time())}-{self.seq}", "app": ",".join(a.id for a in apps), "apps": [a.id for a in apps],
+               "name": name, "host": host.label(), "by": by, "state": "running", "started": time.time(), "ended": None,
+               "log": [], "before": "", "after": "", "ok": None, "results": []}
+        self.items.insert(0, job)
+        del self.items[50:]
+        for a in apps:
+            self.running[a.id] = job
+        return job
+
+    def _go(self, target, args, job, wait):
+        t = threading.Thread(target=target, args=args, daemon=True)
         t.start()
         if wait:
             t.join()
         return job, True
 
-    def _run(self, app, job, force):
+    def start(self, app, by="web", force=False, wait=False):
+        with self.lock:
+            if app.id in self.running:
+                return self.running[app.id], False
+            job = self._new([app], app.name, app.host, by)
+        return self._go(self._run, (app, job, force), job, wait)
+
+    def start_batch(self, apps, by="web", wait=False):
+        """같은 서버·같은 그룹 앱들을 차례로 업데이트하고 그룹 마무리 명령(YAU_GROUP_<그룹>_POST)은 끝에 한 번만"""
+        with self.lock:
+            apps = [a for a in apps if a.id not in self.running]
+            if not apps:
+                return None, False
+            g = self.cfg.groups.get(apps[0].group, {"name": apps[0].group})
+            job = self._new(apps, f"{g['name']} 일괄 업데이트 ({len(apps)}개)", apps[0].host, by)
+        return self._go(self._run_batch, (apps, job), job, wait)
+
+    def _logger(self, job):
         def log(line):
             job["log"].append(f"[{datetime.now():%H:%M:%S}] {line}")
-            del job["log"][:-400]
-        try:
-            before = check_app(app, fetch=False)
-            job["before"] = before.get("current", "")
-            log(f"{app.name} 업데이트 시작 · {app.host.label()} · 지금 {job['before'] or '?'}")
+            del job["log"][:-600]
+        return log
+
+    def _group_post(self, group, host, log):
+        cmd = self.cfg.groups.get(group, {}).get("post")
+        if not cmd:
+            return
+        log(f"마무리 명령 ({self.cfg.groups[group]['name']}): {cmd}")
+        rc = run_stream(host, cmd, log, timeout=900)
+        if rc != 0:
+            raise RuntimeError(f"마무리 명령 실패 (종료 코드 {rc})")
+
+    def _health(self, app, log):
+        if app.health_url:
+            ok, why = wait_health(app.health_url)
+            log(f"상태 확인 {app.health_url}: {'정상' if ok else '응답 없음 - ' + why}")
+            if not ok:
+                raise RuntimeError("업데이트 뒤 응답이 없습니다")
+
+    def _update_one(self, app, log, force=False, group_post=True):
+        before = check_app(app, fetch=False, cfg=self.cfg).get("current", "")
+        log(f"{app.name} 업데이트 시작 · {app.host.label()} · 지금 {before or '?'}")
+        if app.type == "boplugin" and not app.update_cmd:
+            if app.pre and run_stream(app.host, f"set -e\ncd {_q(app.dir)}\n{app.pre}", log, timeout=600) != 0:
+                raise RuntimeError("PRE 명령 실패")
+            bo_update(app, self.cfg, log)
+            if app.post and run_stream(app.host, f"set -e\ncd {_q(app.dir)}\n{app.post}", log, timeout=900) != 0:
+                raise RuntimeError("POST 명령 실패")
+        else:
             rc = run_stream(app.host, update_script(app, force), log, timeout=app.timeout)
             if rc != 0:
                 raise RuntimeError(f"업데이트 명령 실패 (종료 코드 {rc})")
-            if app.health_url:
-                ok, why = wait_health(app.health_url)
-                log(f"상태 확인 {app.health_url}: {'정상' if ok else '응답 없음 - ' + why}")
-                if not ok:
-                    raise RuntimeError("업데이트 뒤 응답이 없습니다")
-            after = check_app(app, fetch=False)
-            job["after"] = after.get("current", "")
+        if group_post:
+            self._group_post(app.group, app.host, log)
+            self._health(app, log)
+        after = check_app(app, fetch=False, cfg=self.cfg).get("current", "")
+        log(f"완료: {before or '?'} → {after or '?'}")
+        return before, after
+
+    def _run(self, app, job, force):
+        log = self._logger(job)
+        try:
+            job["before"], job["after"] = self._update_one(app, log, force)
             job["ok"] = True
-            log(f"완료: {job['before'] or '?'} → {job['after'] or '?'}")
         except Exception as e:
             job["ok"] = False
             log(f"실패: {e}")
         finally:
-            job["state"] = "done" if job["ok"] else "failed"
-            job["ended"] = time.time()
-            with self.lock:
-                self.running.pop(app.id, None)
-            self._save(job)
+            self._finish(job, [app])
             notify(self.cfg, f"{'✅' if job['ok'] else '⚠️'} {app.name} 업데이트 {'완료' if job['ok'] else '실패'} "
                              f"({app.host.label()}) {job['before'] or '?'} → {job['after'] or '?'}"
                              + ("" if job["ok"] else "\n" + "\n".join(job["log"][-5:])))
-            CACHE.drop(app.id)
+
+    def _run_batch(self, apps, job):
+        log = self._logger(job)
+        done = []
+        try:
+            for app in apps:
+                try:
+                    b, a = self._update_one(app, log, group_post=False)
+                    job["results"].append({"app": app.id, "name": app.name, "ok": True, "before": b, "after": a})
+                    done.append(app)
+                except Exception as e:
+                    log(f"{app.name} 실패: {e}")
+                    job["results"].append({"app": app.id, "name": app.name, "ok": False, "error": str(e)})
+            if done:
+                self._group_post(apps[0].group, apps[0].host, log)
+                for app in done:
+                    self._health(app, log)
+            job["ok"] = all(r["ok"] for r in job["results"])
+        except Exception as e:
+            job["ok"] = False
+            log(f"실패: {e}")
+        finally:
+            ok_n = sum(1 for r in job["results"] if r["ok"])
+            job["before"] = f"{len(apps)}개"
+            job["after"] = f"성공 {ok_n} / 실패 {len(apps) - ok_n}"
+            log(f"끝: {job['after']}")
+            self._finish(job, apps)
+            notify(self.cfg, f"{'✅' if job['ok'] else '⚠️'} {job['name']} ({apps[0].host.label()}) {job['after']}\n"
+                             + "\n".join(f"- {r['name']}: " + (f"{r.get('before') or '?'} → {r.get('after') or '?'}" if r["ok"] else "실패")
+                                         for r in job["results"]))
+
+    def _finish(self, job, apps):
+        job["state"] = "done" if job["ok"] else "failed"
+        job["ended"] = time.time()
+        with self.lock:
+            for a in apps:
+                self.running.pop(a.id, None)
+        self._save(job)
+        for a in apps:
+            CACHE.drop(a.id)
 
     def _save(self, job):
         try:
@@ -573,7 +983,7 @@ class Cache:
             hit = self.data.get(app.id)
         if hit and not force and time.time() - hit["checked_at"] < cfg.cache_sec:
             return hit
-        res = check_app(app)
+        res = check_app(app, cfg=cfg)
         with self.lock:
             self.data[app.id] = res
         return res
@@ -587,16 +997,39 @@ CACHE = Cache()
 
 
 def status_all(cfg, force=False, host=None):
+    cfg.discover(force)
     apps = [a for a in cfg.apps.values() if not host or a.host.id == host]
     if not apps:
         return []
-    with ThreadPoolExecutor(max_workers=min(8, len(apps))) as ex:
+    with ThreadPoolExecutor(max_workers=min(12, len(apps))) as ex:
         return list(ex.map(lambda a: CACHE.get(cfg, a, force), apps))
 
 
+def _batches(apps):
+    """(그룹, 서버)별로 묶는다"""
+    out = {}
+    for a in apps:
+        out.setdefault((a.group, a.host.id), []).append(a)
+    return list(out.values())
+
+
+def update_group(cfg, jobs, group, host=None, by="web", wait=False, force_check=False):
+    """그룹에서 '업데이트 가능'인 앱 모두 → 서버마다 일괄 작업 하나"""
+    if group not in cfg.groups:
+        raise KeyError(f"그룹 {group}가 없습니다 (있는 그룹: {', '.join(cfg.groups)})")
+    rows = status_all(cfg, force=force_check, host=host)
+    apps = [cfg.apps[r["id"]] for r in rows if r["state"] == "update" and cfg.apps[r["id"]].group == group]
+    started = []
+    for batch in _batches(apps):
+        job, new = jobs.start_batch(batch, by=by, wait=wait)
+        if new:
+            started.append(job)
+    return started
+
+
 def auto_update(cfg, jobs, host=None, dry=False):
-    """크론에서: 그 서버(없으면 전부)의 AUTO=1 앱 중 새 버전이 있는 것만 업데이트"""
-    done = []
+    """크론에서: 그 서버(없으면 전부)의 AUTO=1 앱 중 새 버전이 있는 것만 업데이트 (그룹 마무리 명령은 묶어서 한 번)"""
+    done, todo = [], []
     for st in status_all(cfg, force=True, host=host):
         app = cfg.apps[st["id"]]
         if not app.auto:
@@ -604,11 +1037,16 @@ def auto_update(cfg, jobs, host=None, dry=False):
         if st["state"] == "update":
             if dry:
                 done.append({"app": app.id, "would_update": True, "current": st.get("current"), "latest": st.get("latest")})
-                continue
-            job, _ = jobs.start(app, by="cron", wait=True)
-            done.append({"app": app.id, "ok": job["ok"], "before": job["before"], "after": job["after"]})
+            else:
+                todo.append(app)
         elif st["state"] in ("error", "dirty"):
             done.append({"app": app.id, "skipped": st["state"], "error": st.get("error") or "로컬 수정 있음"})
+    for batch in _batches(todo):
+        job, _ = jobs.start_batch(batch, by="cron", wait=True)
+        if job:
+            for r in job["results"]:
+                done.append({"app": r["app"], "ok": r["ok"], "before": r.get("before", ""), "after": r.get("after", ""),
+                             **({"error": r["error"]} if not r["ok"] else {})})
     return done
 
 
@@ -740,6 +1178,8 @@ def mcp_tools(cfg):
     tools = [
         {"name": "list_apps", "description": "관리하는 앱들의 현재 버전·최신 버전·상태(latest/update/dirty/error)를 본다. refresh=true면 캐시 없이 다시 확인",
          "inputSchema": {"type": "object", "properties": {"host": {"type": "string", "description": "서버 이름 또는 IP (비우면 전부)"},
+                                                            "group": {"type": "string", "description": "app(스탠드얼론) / boplugin(북오아시스 플러그인)"},
+                                                            "state": {"type": "string", "description": "latest / update / dirty / error 만"},
                                                             "refresh": {"type": "boolean"}}}},
         {"name": "check_app", "description": "앱 하나의 버전을 지금 다시 확인한다",
          "inputSchema": {"type": "object", "properties": {"app": {"type": "string"}}, "required": ["app"]}},
@@ -755,6 +1195,9 @@ def mcp_tools(cfg):
             {"name": "update_app", "description": "앱을 업데이트한다 (git pull / docker compose pull+up / 직접 명령). 끝날 때까지 기다려 결과를 돌려준다",
              "inputSchema": {"type": "object", "properties": {"app": {"type": "string"}, "force": {"type": "boolean", "description": "로컬 수정이 있어도 (git)"}},
                              "required": ["app"]}},
+            {"name": "update_group", "description": "그룹(app=스탠드얼론, boplugin=북오아시스 플러그인)에서 업데이트 가능한 앱을 모두 업데이트한다. "
+                                                    "서버마다 차례로 하고 그룹 마무리 명령(예: BookOasis 재시작)은 끝에 한 번만",
+             "inputSchema": {"type": "object", "properties": {"group": {"type": "string"}, "host": {"type": "string"}}, "required": ["group"]}},
             {"name": "cron_install", "description": "서버별 크론 줄을 .env 설정대로 crontab에 넣는다 (host를 주면 그 서버만)",
              "inputSchema": {"type": "object", "properties": {"host": {"type": "string"}}}},
         ]
@@ -766,8 +1209,10 @@ def mcp_call(cfg, jobs, name, args):
     if name == "list_apps":
         host = cfg.host(args["host"]).id if args.get("host") else None
         rows = status_all(cfg, force=bool(args.get("refresh")), host=host)
-        return [{k: r.get(k) for k in ("id", "name", "host_label", "type", "state", "current", "latest", "current_patch",
-                                       "latest_patch", "note", "error", "url")} for r in rows]
+        rows = [r for r in rows if (not args.get("group") or r.get("group") == args["group"])
+                and (not args.get("state") or r.get("state") == args["state"])]
+        return [{k: r.get(k) for k in ("id", "name", "group", "host_label", "type", "dir", "repo", "state", "current", "latest",
+                                       "current_patch", "latest_patch", "note", "error", "url")} for r in rows]
     if name == "check_app":
         return CACHE.get(cfg, cfg.app(args["app"]), force=True)
     if name == "list_hosts":
@@ -776,12 +1221,16 @@ def mcp_call(cfg, jobs, name, args):
         return cron_status(cfg)
     if name == "job_log":
         return jobs.list()[:max(1, min(30, int(args.get("limit") or 10)))]
-    if name in ("update_app", "cron_install"):
+    if name in ("update_app", "update_group", "cron_install"):
         if not cfg.mcp_allow_update:
             raise PermissionError("MCP로 바꾸는 도구는 꺼져 있습니다 (YAU_MCP_ALLOW_UPDATE=1)")
         if name == "update_app":
             job, _new = jobs.start(cfg.app(args["app"]), by="mcp", force=bool(args.get("force")), wait=True)
             return {k: job[k] for k in ("app", "state", "ok", "before", "after", "log")}
+        if name == "update_group":
+            jl = update_group(cfg, jobs, args["group"], host=cfg.host(args["host"]).id if args.get("host") else None,
+                              by="mcp", wait=True, force_check=True)
+            return [{k: j[k] for k in ("name", "host", "ok", "after", "results", "log")} for j in jl] or "업데이트할 앱이 없습니다"
         return cron_apply(cfg, host=cfg.host(args["host"]).id if args.get("host") else None)
     raise KeyError(f"없는 도구: {name}")
 
@@ -898,7 +1347,9 @@ def make_handler(cfg, jobs):
                 force = "force=1" in qs
                 rows = status_all(cfg, force=force)
                 return self._send(200, {"apps": rows, "now": time.time(), "cache_sec": cfg.cache_sec,
-                                        "status_cache_sec": cfg.status_cache_sec, "running": list(jobs.running)})
+                                        "status_cache_sec": cfg.status_cache_sec, "running": list(jobs.running),
+                                        "groups": [{"id": g["id"], "name": g["name"], "post": bool(g["post"])} for g in cfg.groups.values()],
+                                        "scan_errors": cfg.scan_errors})
             if path == "/api/jobs":
                 return self._send(200, {"jobs": jobs.list()})
             if path == "/api/cron":
@@ -928,6 +1379,11 @@ def make_handler(cfg, jobs):
                     app = cfg.app(str(body.get("app", "")))
                     job, new = jobs.start(app, by="web", force=bool(body.get("force")))
                     return self._send(200, {"ok": True, "job": job["id"], "already": not new})
+                if path == "/api/update_group":
+                    host = cfg.host(body["host"]).id if body.get("host") else None
+                    started = update_group(cfg, jobs, str(body.get("group", "")), host=host, by="web")
+                    return self._send(200, {"ok": True, "jobs": [j["id"] for j in started],
+                                            "apps": sum(len(j["apps"]) for j in started)})
                 if path == "/api/cron/install":
                     host = cfg.host(body["host"]).id if body.get("host") else None
                     return self._send(200, {"ok": True, "done": cron_apply(cfg, host=host, remove=bool(body.get("remove")))})
@@ -969,18 +1425,26 @@ PAGE = r"""<!doctype html>
 .note{font-size:13px;color:var(--muted);margin:12px 0 10px;word-break:break-all}.note.err{color:#fca5a5}.acts{display:flex;gap:8px;flex-wrap:wrap}
 pre{background:#0a1120;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:320px;overflow:auto;margin:10px 0 0}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:8px;text-align:left;vertical-align:top}
-.hidden{display:none}.muted{color:var(--muted)}code{font-size:12px}
+.hidden{display:none}
+.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px}.chip{border:1px solid var(--line);background:var(--card2);color:var(--text);padding:6px 12px;border-radius:999px;cursor:pointer;font:inherit;font-size:13px}
+.chip.on{border-color:var(--accent);background:rgba(59,130,246,.2)}.chip b{color:#fcd34d;margin-left:4px}
+.filters input[type=search]{background:var(--card2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px;min-width:200px}
+.filters label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:5px}
+.sec{margin:0 0 26px}.sech{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.sech h3{margin:0;font-size:19px}.sech h3 small{font-size:13px;color:var(--muted);font-weight:500;margin-left:6px}
+.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fcd34d;border-radius:10px;padding:8px 12px;font-size:13px;margin-bottom:12px}.muted{color:var(--muted)}code{font-size:12px}
 @media(max-width:560px){.wrap{padding:16px 12px 40px}.grid{grid-template-columns:1fr}.card{padding:14px}.v{padding:10px 12px}.v b{font-size:15px}h1{font-size:24px}}
 </style></head><body><div class="wrap">
 <h1>__TITLE__</h1><p class="sub">__SUBTITLE__</p>
 <div class="tabs"><button class="tab on" data-t="apps">업데이트 관리</button><button class="tab" data-t="cron">서버별 크론</button><button class="tab" data-t="jobs">실행 기록</button></div>
 <div class="bar"><button class="btn" id="refresh">↻ 현재 탭 새로고침</button><span id="stat"></span></div>
-<div id="v-apps" class="grid"></div>
+<div id="v-apps"><div class="filters" id="filters"></div><div id="scanwarn"></div><div id="secs"></div></div>
 <div id="v-cron" class="hidden"></div>
 <div id="v-jobs" class="hidden"></div>
 </div>
 <script>
-const $=s=>document.querySelector(s);let tab='apps',timer=null,running=[];
+const $=s=>document.querySelector(s);let tab='apps',timer=null,running=[],APPS=[],GROUPS=[],F={g:'all',q:'',only:false};
+const ORDER={update:0,dirty:1,error:2,latest:3};
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=t=>t?new Date(t*1000).toLocaleTimeString('ko-KR',{hour12:false}):'';
 async function api(p,body){const r=await fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json','X-YAU':'1'},body:JSON.stringify(body)}:{});
@@ -988,18 +1452,37 @@ async function api(p,body){const r=await fetch(p,body?{method:'POST',headers:{'C
 const BADGE={latest:['b-latest','최신 버전'],update:['b-update','업데이트 가능'],error:['b-error','확인 실패'],dirty:['b-dirty','로컬 수정 있음'],run:['b-run','업데이트 중...']};
 function card(a){const st=running.includes(a.id)?'run':a.state,[cls,txt]=BADGE[st]||BADGE.error;
   const patch=a.current_patch||a.latest_patch?`현재 패치 ${esc(a.current_patch||'?')} · 원격 패치 ${esc(a.latest_patch||'?')} · ${esc(a.host_label)}`:'';
-  const note=a.ok?[a.type==='git'?`${esc(a.name)} · ${esc(a.note)} · ${esc(a.host_label)}`:patch||esc(a.host_label),a.type!=='git'?esc(a.note):'',
+  const note=a.ok?[a.type==='git'?`${esc(a.name)} · ${esc(a.note)}`:a.type==='boplugin'?esc(a.note):patch||esc(a.host_label),a.type!=='git'&&a.type!=='boplugin'?esc(a.note):'',
     a.dirty&&a.dirty.length?'로컬 수정: '+esc(a.dirty.join(', ')):''].filter(Boolean).join('<br>'):esc(a.error);
   const can=st==='update'||st==='dirty'||(a.ok&&a.type==='cmd'&&st!=='run'&&(!a.latest||a.latest==='?'));
   return `<div class="card"><div class="ch"><h2>${esc(a.name)}</h2><span class="badge ${cls}">${txt}</span></div>
-  <div class="host">서버 · ${esc(a.host_label)}</div>
+  <div class="host">서버 · ${esc(a.host_label)}${a.dir?` · <code>${esc(a.dir)}</code>`:''}</div>
   <div class="vs"><div class="v"><small>현재 버전</small><b>${esc(a.current||'?')}</b></div><div class="v"><small>최신 버전 / 원격</small><b>${esc(a.latest||'?')}</b></div></div>
   <div class="note ${a.ok?'':'err'}">${note}</div>
   <div class="acts">${st==='run'?'<button class="btn" disabled>업데이트 중...</button>':can?`<button class="btn pri" data-up="${esc(a.id)}" data-force="${st==='dirty'?1:0}">${st==='dirty'?'강제 업데이트':'업데이트'}</button>`:`<button class="btn" disabled>${a.ok?'최신 버전입니다':'확인 실패'}</button>`}
-  ${a.url?`<a class="btn" href="${esc(a.url)}" target="_blank" rel="noopener">${esc(a.name.split(' (')[0])} 열기 ↗</a>`:''}</div></div>`}
+  ${a.url?`<a class="btn" href="${esc(a.url)}" target="_blank" rel="noopener">${/github\.com/.test(a.url)?'GitHub':esc(a.name.split(' (')[0])+' 열기'} ↗</a>`:''}</div></div>`}
+function render(){const q=F.q.toLowerCase(),cnt=g=>APPS.filter(a=>g==='all'||a.group===g),upd=l=>l.filter(a=>a.state==='update').length;
+  $('#filters').innerHTML=[{id:'all',name:'전체'},...GROUPS].filter(g=>g.id==='all'||cnt(g.id).length).map(g=>{const l=cnt(g.id),u=upd(l);
+    return `<button class="chip ${F.g===g.id?'on':''}" data-g="${esc(g.id)}">${esc(g.name)} ${l.length}${u?`<b>↑${u}</b>`:''}</button>`}).join('')
+    +`<input type="search" id="q" placeholder="이름·경로·저장소 검색" value="${esc(F.q)}"><label><input type="checkbox" id="only" ${F.only?'checked':''}>업데이트 가능만</label>`;
+  const secs=GROUPS.filter(g=>F.g==='all'||F.g===g.id).map(g=>{const all=APPS.filter(a=>a.group===g.id);if(!all.length)return'';
+    const l=all.filter(a=>(!F.only||a.state==='update')&&(!q||[a.name,a.id,a.dir,a.repo,a.host_label].join(' ').toLowerCase().includes(q)))
+      .sort((x,y)=>(ORDER[x.state]??9)-(ORDER[y.state]??9)||x.name.localeCompare(y.name));const u=upd(all);
+    return `<div class="sec"><div class="sech"><h3>${esc(g.name)}<small>${all.length}개 · 업데이트 가능 ${u}</small></h3>
+      ${u?`<button class="btn pri" data-upg="${esc(g.id)}" data-n="${u}" data-post="${g.post?1:0}">업데이트 가능 ${u}개 모두 업데이트</button>`:''}</div>
+      <div class="grid">${l.map(card).join('')||'<p class="muted">조건에 맞는 앱이 없습니다.</p>'}</div></div>`}).join('');
+  $('#secs').innerHTML=secs||'<p class="muted">.env의 YAU_APPS 또는 YAU_HOST_&lt;서버&gt;_SCAN / _BO_PLUGINS 를 적어 주세요.</p>';
+  const qi=$('#q');qi.oninput=()=>{F.q=qi.value;const p=qi.selectionStart;render();const n=$('#q');n.focus();n.setSelectionRange(p,p)};
+  $('#only').onchange=e=>{F.only=e.target.checked;render()}}
+document.addEventListener('click',e=>{const c=e.target.closest('[data-g]');if(c){F.g=c.dataset.g;render()}});
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-upg]');if(!b)return;const g=b.dataset.upg,gn=(GROUPS.find(x=>x.id===g)||{}).name||g;
+  if(!confirm(`${gn}에서 업데이트 가능한 ${b.dataset.n}개를 모두 업데이트할까요?`+(b.dataset.post==='1'?'\n(서버마다 차례로 업데이트한 뒤 마무리 명령을 한 번만 실행합니다)':'')))return;
+  try{const d=await api('/api/update_group',{group:g});alert(d.apps?`${d.apps}개 업데이트를 시작했습니다 (실행 기록 탭에서 진행 확인)`:'업데이트할 앱이 없습니다');loadApps(false);poll()}
+  catch(err){alert('실패: '+err.message)}});
 async function loadApps(force){$('#stat').textContent='조회 중...';
-  try{const d=await api('/api/apps'+(force?'?force=1':''));running=d.running||[];
-    $('#v-apps').innerHTML=d.apps.length?d.apps.map(card).join(''):'<p class="muted">.env의 YAU_APPS에 앱을 적어 주세요.</p>';
+  try{const d=await api('/api/apps'+(force?'?force=1':''));running=d.running||[];APPS=d.apps;GROUPS=d.groups||[];
+    const se=Object.entries(d.scan_errors||{});$('#scanwarn').innerHTML=se.length?`<div class="warn">자동 수집 실패: ${se.map(([k,v])=>esc(k)+' - '+esc(v)).join('<br>')}</div>`:'';
+    render();
     $('#stat').innerHTML=`<span class="okmark">✓ 조회 완료</span> 최근 조회: ${fmt(d.now)} · 서버 상태 ${d.status_cache_sec}초 / 업데이트 버전 ${Math.round(d.cache_sec/60)}분 캐시`;
     if(running.length)poll();}catch(e){$('#stat').textContent='조회 실패: '+e.message}}
 function poll(){clearTimeout(timer);timer=setTimeout(async()=>{const d=await api('/api/jobs').catch(()=>null);if(!d)return poll();
@@ -1041,7 +1524,7 @@ loadApps(false);
 def _print_status(rows):
     for r in rows:
         mark = {"latest": "✓ 최신", "update": "↑ 업데이트 가능", "dirty": "! 로컬 수정", "error": "✗ 확인 실패"}[r["state"]]
-        print(f"{r['id']:<14} {r['host_label']:<26} {str(r.get('current') or '?'):<16} → {str(r.get('latest') or '?'):<16} {mark}"
+        print(f"{r['id']:<24} {r.get('group', ''):<9} {r['host_label']:<26} {str(r.get('current') or '?'):<16} → {str(r.get('latest') or '?'):<16} {mark}"
               + (f"  ({r.get('error')})" if r.get("error") else ""))
 
 
@@ -1056,6 +1539,10 @@ def main(argv=None):
     p = sub.add_parser("update", help="앱 업데이트")
     p.add_argument("app")
     p.add_argument("--force", action="store_true", help="로컬 수정이 있어도 (git)")
+    p = sub.add_parser("update-group", help="그룹(app / boplugin)에서 업데이트 가능한 앱 모두 (마무리 명령은 한 번)")
+    p.add_argument("group")
+    p.add_argument("--host")
+    sub.add_parser("discover", help="서버에서 자동으로 찾은 저장소·플러그인 목록")
     p = sub.add_parser("auto", help="AUTO=1 앱 중 새 버전만 업데이트 (크론용)")
     p.add_argument("--host")
     p.add_argument("--dry-run", action="store_true")
@@ -1075,6 +1562,22 @@ def main(argv=None):
         job, _ = jobs.start(cfg.app(a.app), by="cli", force=a.force, wait=True)
         print("\n".join(job["log"]))
         return 0 if job["ok"] else 1
+    if a.cmd == "update-group":
+        jl = update_group(cfg, jobs, a.group, host=cfg.host(a.host).id if a.host else None, by="cli", wait=True, force_check=True)
+        for j in jl:
+            print("\n".join(j["log"]))
+        if not jl:
+            print("업데이트할 앱이 없습니다")
+        return 0 if all(j["ok"] for j in jl) else 1
+    if a.cmd == "discover":
+        found = cfg.discover(force=True)
+        for r in found:
+            print(f"{r.get('id', '-'):<28} {cfg.groups.get(r['group'], {}).get('name', r['group']):<12} {r['host']:<10} {r['dir']:<48} "
+                  f"{r['repo'] or '(원격 모름)'}" + ("  [SKIP]" if r.get("skipped") else ""))
+        for k, v in cfg.scan_errors.items():
+            print(f"! {k}: {v}", file=sys.stderr)
+        print(f"{len(found)}개", file=sys.stderr)
+        return 0
     if a.cmd == "auto":
         res = auto_update(cfg, jobs, host=cfg.host(a.host).id if a.host else None, dry=a.dry_run)
         print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] auto {a.host or '전체'}: " + json.dumps(res, ensure_ascii=False))
@@ -1102,7 +1605,9 @@ def main(argv=None):
             return 2
         os.makedirs(cfg.log_dir, exist_ok=True)
         srv = ThreadingHTTPServer((cfg.bind, cfg.port), make_handler(cfg, jobs))
-        print(f"ym_auto_updater {__version__}: http://{cfg.bind}:{cfg.port}/  (앱 {len(cfg.apps)}개, 서버 {len(cfg.hosts)}개, MCP: /mcp)")
+        auto = sum(1 for h in cfg.hosts.values() if h.scan or h.bo_plugins)
+        print(f"ym_auto_updater {__version__}: http://{cfg.bind}:{cfg.port}/  (직접 적은 앱 {len(cfg.static_apps)}개, 서버 {len(cfg.hosts)}개"
+              + (f" 중 {auto}개는 자동 수집" if auto else "") + ", MCP: /mcp)")
         try:
             srv.serve_forever()
         except KeyboardInterrupt:

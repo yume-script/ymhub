@@ -290,3 +290,146 @@ def test_serve_refuses_open_without_password(tmp_path, capsys):
     envp = tmp_path / ".env"
     envp.write_text("YAU_BIND=0.0.0.0\n")
     assert Y.main(["--env", str(envp), "serve"]) == 2
+
+
+# ---------------------------------------------------------------- 자동 수집 · 북오아시스 플러그인 · 그룹
+def test_extract_bo_version():
+    assert Y.extract_version('{"plugin version": "2.56.0"}') == "2.56.0"
+    assert Y.extract_version('"plugin version": "0.1.3"') == "0.1.3"
+    assert Y.extract_version("name: x\nversion: 1.2.3\n") == "1.2.3"
+
+
+def test_parse_remote():
+    assert Y.parse_remote("https://tok@github.com/yume-script/tgup.git") == (
+        "yume-script/tgup", "https://github.com/yume-script/tgup", "https://github.com/yume-script/tgup.git")
+    assert Y.parse_remote("git@github.com:yume-script/ym_player.git")[:2] == ("yume-script/ym_player", "https://github.com/yume-script/ym_player")
+
+
+def make_plugin_zip(path, version, extra=b"print('v2')\n"):
+    import zipfile
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("myplug-main/VERSION", '{"plugin version": "%s"}' % version)
+        z.writestr("myplug-main/myplug.py", extra)
+        z.writestr("myplug-main/tests/test_x.py", "x")
+        z.writestr("myplug-main/.github/workflows/a.yml", "x")
+
+
+@pytest.fixture
+def world(tmp_path):
+    """서버 하나: /srv 아래 git 저장소 둘 + BookOasis plugins (플러그인 둘, 하나는 github.txt 기록)"""
+    srv, bo = tmp_path / "srv", tmp_path / "bo" / "plugins"
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    for name in ("alpha", "beta"):
+        up = remote / f"{name}.git"
+        sh(tmp_path, "git", "init", "-q", "--bare", "-b", "main", str(up))
+        w = tmp_path / f"w_{name}"
+        sh(tmp_path, "git", "clone", "-q", str(up), str(w))
+        sh(w, "git", "config", "user.email", "t@t"); sh(w, "git", "config", "user.name", "t")
+        (w / "VERSION").write_text("1.0.0\n")
+        sh(w, "git", "add", "."); sh(w, "git", "commit", "-qm", "v1"); sh(w, "git", "push", "-q", "origin", "main")
+        sh(tmp_path, "git", "clone", "-q", str(up), str(srv / name))
+        sh(srv / name, "git", "remote", "set-url", "origin", f"https://github.com/yume-script/{name}.git")
+        sh(srv / name, "git", "config", f"url.{up}.insteadOf", f"https://github.com/yume-script/{name}.git")
+    (srv / "node_modules" / "junk").mkdir(parents=True)
+    sh(srv / "node_modules" / "junk", "git", "init", "-q")
+    meta = bo / "metadata"
+    for name, ver in (("myplug", "1.0.0"), ("other", "3.0.0")):
+        (meta / name).mkdir(parents=True)
+        (meta / name / "VERSION").write_text('{"plugin version": "%s"}' % ver)
+        (meta / name / f"{name}.py").write_text("print('v1')\n")
+        (meta / name / "keep.json").write_text("{}")
+    (meta / "__pycache__").mkdir()
+    (bo / "data" / "plugin_board").mkdir(parents=True)
+    (bo / "data" / "plugin_board" / "github.txt").write_text("myplug\thttps://github.com/yume-script/myplug\n")
+    files = tmp_path / "files"
+    files.mkdir()
+    (files / "yume-script" / "myplug").mkdir(parents=True)
+    (files / "yume-script" / "myplug" / "VERSION").write_text('{"plugin version": "1.2.0"}')
+    make_plugin_zip(files / "myplug.zip", "1.2.0")
+    marker = tmp_path / "restarts.txt"
+    env = f"""
+YAU_GROUP_boplugin_AUTO=0
+YAU_HOSTS=h1
+YAU_HOST_h1_ADDR=10.0.0.1
+YAU_HOST_h1_SCAN={srv}
+YAU_HOST_h1_BO_PLUGINS={bo}
+YAU_BO_VERSION_URL=file://{files}/{{repo}}/VERSION
+YAU_BO_ZIP_URL=file://{files}/{{name}}.zip
+YAU_GROUP_boplugin_POST=echo restart >> {marker}
+YAU_APP_beta_NAME=Beta App
+YAU_APP_bo_other_SKIP=1
+YAU_LOG_DIR={tmp_path / 'logs'}
+"""
+    cfg = Y.Config(Y.parse_env(env), str(tmp_path / ".env"))
+    return cfg, tmp_path, marker
+
+
+def test_discover(world):
+    cfg, tmp, _ = world
+    found = cfg.discover(force=True)
+    assert not cfg.scan_errors
+    ids = sorted(cfg.apps)
+    assert ids == ["alpha", "beta", "bo_myplug"]          # node_modules 제외, bo_other SKIP
+    a = cfg.apps["alpha"]
+    assert a.type == "git" and a.group == "app" and a.repo == "yume-script/alpha" and a.url == "https://github.com/yume-script/alpha"
+    assert cfg.apps["beta"].name == "Beta App"            # .env 로 덮어쓰기
+    p = cfg.apps["bo_myplug"]
+    assert p.type == "boplugin" and p.group == "boplugin" and p.repo == "yume-script/myplug"
+    assert len(found) == 4 and cfg.app("bo_myplug") is p
+
+
+def test_bo_check_and_batch_update(world):
+    cfg, tmp, marker = world
+    rows = {r["id"]: r for r in Y.status_all(cfg, force=True)}
+    assert rows["alpha"]["state"] == "latest" and rows["alpha"]["current"] == "1.0.0"
+    r = rows["bo_myplug"]
+    assert r["state"] == "update" and r["current"] == "1.0.0" and r["latest"] == "1.2.0", r
+    jobs = Y.Jobs(cfg)
+    started = Y.update_group(cfg, jobs, "boplugin", wait=True)
+    assert len(started) == 1
+    job = started[0]
+    assert job["ok"], job["log"]
+    d = tmp / "bo" / "plugins" / "metadata" / "myplug"
+    assert '"1.2.0"' in (d / "VERSION").read_text()
+    assert (d / "myplug.py").read_text() == "print('v2')\n"
+    assert (d / "keep.json").exists()                     # 원래 있던 파일은 남김
+    assert not (d / "tests").exists() and not (d / ".github").exists()
+    backups = list((tmp / "bo" / "plugins" / "data" / "ym_auto_updater" / "backup").glob("myplug-*.tar.gz"))
+    assert len(backups) == 1
+    assert marker.read_text().count("restart") == 1       # 마무리 명령은 한 번
+    assert job["results"][0]["after"] == "1.2.0"
+    assert Y.status_all(cfg, force=True) and Y.CACHE.get(cfg, cfg.apps["bo_myplug"], force=True)["state"] == "latest"
+
+
+def test_single_bo_update_runs_group_post(world):
+    cfg, tmp, marker = world
+    cfg.discover(force=True)
+    job, _ = Y.Jobs(cfg).start(cfg.apps["bo_myplug"], wait=True)
+    assert job["ok"], job["log"]
+    assert marker.read_text().count("restart") == 1
+
+
+def test_bo_zip_rejects_non_plugin(tmp_path):
+    import zipfile
+    zp = io.BytesIO()
+    with zipfile.ZipFile(zp, "w") as z:
+        z.writestr("x-main/README.md", "hi")
+    with pytest.raises(RuntimeError):
+        Y.zip_to_tar(zp.getvalue(), "x")
+
+
+def test_auto_update_batches(world):
+    cfg, tmp, marker = world
+    cfg.groups["boplugin"]["auto"] = True
+    cfg.discover(force=True)
+    assert cfg.apps["bo_myplug"].auto is True and cfg.apps["alpha"].auto is False
+    res = Y.auto_update(cfg, Y.Jobs(cfg))
+    assert res == [{"app": "bo_myplug", "ok": True, "before": "1.0.0", "after": "1.2.0"}]
+    assert marker.read_text().count("restart") == 1
+
+
+def test_mcp_list_apps_group(world):
+    cfg, tmp, _ = world
+    r = Y.mcp_call(cfg, Y.Jobs(cfg), "list_apps", {"group": "boplugin", "refresh": True})
+    assert [x["id"] for x in r] == ["bo_myplug"] and r[0]["state"] == "update"
