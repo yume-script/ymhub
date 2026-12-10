@@ -274,7 +274,10 @@
     var h = b.dataset.cron;
     if (!confirm((h ? h + ' 서버의' : '모든 서버의') + ' crontab에 설정대로 넣을까요? (ym_auto_updater 표시 사이만 바뀝니다)')) return;
     api('api/cron/install', { host: h || null }).then(function (d) {
-      toast('넣었습니다: ' + d.done.map(function (x) { return x.target + ' ' + x.tag; }).join(', '), 'success'); PAGES.cron();
+      var ch = d.done.filter(function (x) { return x.changed; });
+      toast(ch.length ? '넣었습니다: ' + ch.map(function (x) { return x.target + ' ' + x.tag + ' ' + x.lines + '줄'; }).join(', ')
+        : '이미 설정과 같아 바꿀 것이 없습니다' + (d.done.every(function (x) { return !x.lines; }) ? ' (넣을 줄 없음 - [설정 › 서버]에서 자동 업데이트 시각이나 추가 줄을 적으세요)' : ''), 'success');
+      PAGES.cron();
     }).catch(function (err) { toast('실패: ' + err.message, 'error'); });
   });
 

@@ -493,3 +493,30 @@ def test_explicit_unit_missing_fails(gitapp, fake_systemctl):
     sh(other, "git", "commit", "-qam", "v"); sh(other, "git", "push", "-q", "origin", "main")
     job, _ = Y.Jobs(cfg).start(app, wait=True)
     assert job["ok"] is False and any("찾지 못했습니다" in x for x in job["log"])
+
+
+def test_crontab_ignores_login_shell_noise(tmp_path, monkeypatch):
+    """bash -l 이 .bash_profile 에서 찍는 글(인사말 등)이 crontab 으로 섞여 들어가 'bad minute' 로 거절되던 문제"""
+    home, bin_, tab = tmp_path / "home", tmp_path / "bin", tmp_path / "tab"
+    home.mkdir(); bin_.mkdir()
+    (home / ".bash_profile").write_text(f'export PATH="{bin_}:$PATH"\necho "Welcome to plex01 - 마지막 로그인"\n')
+    fake = bin_ / "crontab"
+    fake.write_text(f'#!/bin/sh\nT="{tab}"\nif [ "$1" = "-l" ]; then [ -f "$T" ] && cat "$T" || {{ echo "no crontab for root" >&2; exit 1; }}; exit 0; fi\n'
+                    'if [ "$1" = "-" ]; then cat > "$T.new"; if grep -v "^#" "$T.new" | grep -qv "^[0-9*@]"; then grep -v "^#" "$T.new" | grep -v "^$" | grep -qv "^[0-9*@]" '
+                    '&& { echo "\\"-\\":1: bad minute" >&2; echo "errors in crontab file, can\'t install." >&2; exit 1; }; fi; mv "$T.new" "$T"; exit 0; fi\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    cfg = cfg_from("YAU_HOSTS=etc\nYAU_HOST_etc_ADDR=192.168.0.26\nYAU_HOST_etc_CRON=17 4 * * *\n"
+                   "YAU_HOST_etc_CRON_EXTRA=0 5 * * 0 echo hi", str(tmp_path / ".env"))
+    assert Y.crontab_get(Y.LOCAL) == ""                                  # 인사말은 빼고, crontab 이 없으면 빈 글
+    done = Y.cron_apply(cfg)
+    assert all(d["changed"] for d in done)
+    text = tab.read_text()
+    assert "Welcome" not in text and Y.read_block(text, "auto") and Y.read_block(text, "host:etc")[-1] == "0 5 * * 0 echo hi"
+    assert Y.crontab_get(Y.LOCAL) == text
+    mtime = tab.stat().st_mtime_ns
+    done = Y.cron_apply(cfg)                                             # 같으면 다시 쓰지 않음
+    assert not any(d["changed"] for d in done) and tab.stat().st_mtime_ns == mtime
+    assert all(x["same"] for x in Y.cron_status(cfg))
+    Y.cron_apply(cfg, remove=True)
+    assert Y.read_block(tab.read_text(), "auto") is None
