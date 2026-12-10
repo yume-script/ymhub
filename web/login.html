@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ko" data-theme="dark" data-accent="amber">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#141517">
+<meta name="robots" content="noindex">
+<title>로그인 · YM HUB</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700&display=swap">
+<script>
+  // 테마를 그리기 전에 정해 둔다 (깜빡임 방지)
+  (function () { try { var t = JSON.parse(localStorage.getItem('yau_theme') || '{}') || {};
+    document.documentElement.setAttribute('data-theme', t.theme || 'dark');
+    document.documentElement.setAttribute('data-accent', t.accent || 'amber'); } catch (e) { /* 저장소를 못 쓰는 브라우저 */ } })();
+</script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" crossorigin="anonymous" referrerpolicy="no-referrer">
+<link rel="stylesheet" href="static/theme.css">
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body class="login-body">
+<main class="login-wrap">
+  <div class="login-brand"><span class="brand-mark shell-mark"><svg class="logo-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 3v5h5"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 21v-5h-5"/></svg></span> <span class="brand-name" id="brandName">YM HUB</span></div>
+  <form id="loginForm" class="login-card" autocomplete="on" novalidate>
+    <h1 id="loginTitle">로그인</h1>
+    <p id="setupNote" class="login-note" hidden>아직 계정이 없습니다. 관리자 아이디와 비밀번호(8자 이상)를 정해 주세요.<br>정한 값은 .env 에 해시로 저장되고, 들어간 뒤 왼쪽 아래 [계정]에서 바꿀 수 있습니다.</p>
+    <label class="login-field">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/></svg>
+      <input id="username" name="username" type="text" placeholder="아이디" autocomplete="username" autocapitalize="off" spellcheck="false" required>
+    </label>
+    <label class="login-field">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+      <input id="password" name="password" type="password" placeholder="비밀번호" autocomplete="current-password" required>
+    </label>
+    <label class="login-field" id="confirmField" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+      <input id="confirm" type="password" placeholder="비밀번호 확인" autocomplete="new-password">
+    </label>
+    <div id="loginError" class="login-error" role="alert" hidden></div>
+    <button id="loginBtn" class="login-btn" type="submit">로그인</button>
+    <label class="login-remember" id="rememberRow"><input id="remember" type="checkbox" checked> 로그인 유지 (30일)</label>
+  </form>
+</main>
+<script src="static/login.js"></script>
+</body>
+</html>

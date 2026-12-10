@@ -3,7 +3,8 @@
 """ym_auto_updater (YM HUB) - 여러 서버의 앱(Git / Docker Compose / 직접 명령)을 한 화면에서 버전 확인·원클릭 업데이트.
 
 - 설정은 모두 .env (env.example 참고): 서버(IP·ssh·크론)와 앱(종류·경로·버전 읽는 곳·업데이트 뒤 명령)
-- 웹 대시보드:   python3 ym_auto_updater.py serve         (업데이트 관리 / 서버별 크론 / 실행 기록, /mcp)
+- 웹 화면:       python3 ym_auto_updater.py serve         (로그인 → 업데이트 관리 / 실행 기록 / 서버별 크론,
+                 설정: 서버 / 앱 / 그룹 / 일반 / .env 직접 - 웹에서 고치고 검사·접속 확인·버전 확인 뒤 저장, /mcp)
 - 명령줄:        python3 ym_auto_updater.py status | update <앱> | auto [--host 서버] | cron show|install|remove
 - MCP (stdio):   python3 ym_auto_updater.py mcp           (AI 클라이언트에서 버전 조회·업데이트·크론)
 - 다른 서버는 ssh(키 인증, BatchMode)로 명령을 보낸다. ssh를 비우면 이 서버에서 바로.
@@ -13,12 +14,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import os
 import re
+import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -31,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -155,6 +160,7 @@ class App:
         self.discovered = _on(g("DISCOVERED"), False)
         self.group = g("GROUP", "boplugin" if self.type == "boplugin" else "app")
         self.systemd = g("SYSTEMD")                 # 유닛 이름 / auto (저장소 이름과 같은 서비스) / off - 비우면 그룹 설정
+        self.seed = {}                              # 자동 수집으로 찾은 값 (Config.discover)
         if self.type in ("git", "compose", "boplugin") and not self.dir and not self.update_cmd:
             raise ValueError(f"앱 {aid}: DIR이 필요합니다")
         if self.type == "cmd" and not self.update_cmd:
@@ -175,7 +181,10 @@ class Config:
         self.bind = g("YAU_BIND", "127.0.0.1")
         self.port = int(g("YAU_PORT", "8790") or 8790)
         self.user = g("YAU_USER", "admin")
-        self.password = g("YAU_PASSWORD")
+        self.password = g("YAU_PASSWORD")             # (예전 방식: 평문) - 웹에서 로그인하면 해시로 바꿔 적는다
+        self.password_hash = g("YAU_PASSWORD_HASH")   # pbkdf2_sha256$반복$소금$해시 (웹 [계정]에서 정함)
+        self.session_secret = g("YAU_SESSION_SECRET")
+        self.trusted_proxies = g("YAU_TRUSTED_PROXIES", "127.0.0.1,::1")
         self.allow_noauth = _on(g("YAU_ALLOW_NOAUTH"), False)
         self.cache_sec = int(g("YAU_CACHE_SEC", "180") or 180)
         self.status_cache_sec = int(g("YAU_STATUS_CACHE_SEC", "35") or 35)
@@ -222,7 +231,12 @@ class Config:
             self._fill(a)
         self.apps = dict(self.static_apps)
         self.found, self.scan_errors, self._scan_at = [], {}, 0.0
+        self.skipped = {}           # SKIP=1 로 숨긴 자동 수집 앱 (id → 찾은 값)
         self._scan_lock = threading.Lock()
+
+    @property
+    def has_login(self):
+        return bool(self.password_hash or self.password)
 
     def _fill(self, a):
         """그룹 기본값 (SYSTEMD) - 직접 쓰는 명령(UPDATE_CMD)이 있는 앱은 건드리지 않음"""
@@ -239,6 +253,7 @@ class Config:
             if not force and self._scan_at and time.time() - self._scan_at < self.scan_sec:
                 return self.found
             found, errs = [], {}
+            self.skipped = {}
             with ThreadPoolExecutor(max_workers=min(8, len(hosts))) as ex:
                 for h, res in zip(hosts, ex.map(lambda h: _try(scan_all, self, h), hosts)):
                     if isinstance(res, Exception):
@@ -262,15 +277,18 @@ class Config:
                 r["id"] = aid
                 pre = f"YAU_APP_{aid}_"
                 grp = self.groups.get(r["group"], {})
-                env = {pre + "TYPE": r["type"], pre + "GROUP": r["group"], pre + "HOST": r["host"], pre + "DIR": r["dir"],
-                       pre + "NAME": r["name"], pre + "URL": r["web"], pre + "REPO": r["repo"], pre + "DISCOVERED": "1",
-                       pre + "AUTO": "1" if (self.hosts[r["host"]].scan_auto or grp.get("auto")) else "0"}
+                seed = {pre + "TYPE": r["type"], pre + "GROUP": r["group"], pre + "HOST": r["host"], pre + "DIR": r["dir"],
+                        pre + "NAME": r["name"], pre + "URL": r["web"], pre + "REPO": r["repo"], pre + "DISCOVERED": "1",
+                        pre + "AUTO": "1" if (self.hosts[r["host"]].scan_auto or grp.get("auto")) else "0"}
+                env = dict(seed)
                 env.update({k: v for k, v in self.env.items() if k.startswith(pre)})   # .env 의 YAU_APP_<id>_* 로 덮어쓰기
                 if _on(env.get(pre + "SKIP"), False):
                     r["skipped"] = True
+                    self.skipped[aid] = seed
                     continue
                 try:
                     new[aid] = self._fill(App(aid, env, self.hosts))
+                    new[aid].seed = seed        # 찾은 그대로의 값 (웹 설정에서 덮어쓰기 확인용)
                 except ValueError as e:
                     errs[f"{r['host']}:{r['dir']}"] = str(e)
             self.apps = {**self.static_apps, **new}
@@ -1002,20 +1020,35 @@ class Jobs:
         return self.items[:30]
 
 
-def notify(cfg, text):
-    """디스코드 웹훅 / 텔레그램 봇 (설정했을 때만, 실패해도 무시)"""
-    try:
-        if cfg.notify_discord:
-            req = urllib.request.Request(cfg.notify_discord, data=json.dumps({"content": text[:1900]}).encode(),
-                                         headers={"Content-Type": "application/json", "User-Agent": "ym_auto_updater"})
-            urllib.request.urlopen(req, timeout=10).read()   # noqa: S310
-        if cfg.notify_tg_token and cfg.notify_tg_chat:
-            data = json.dumps({"chat_id": cfg.notify_tg_chat, "text": text[:3900]}).encode()
-            req = urllib.request.Request(f"https://api.telegram.org/bot{cfg.notify_tg_token}/sendMessage", data=data,
-                                         headers={"Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=10).read()   # noqa: S310
-    except Exception:
-        pass
+def notify(cfg, text, strict=False):
+    """디스코드 웹훅 / 텔레그램 봇 (설정했을 때만). strict=False면 실패해도 무시, True면 {채널: 결과} (웹의 [알림 시험])"""
+    res = {}
+    targets = []
+    if cfg.notify_discord:
+        targets.append(("디스코드", lambda: urllib.request.Request(
+            cfg.notify_discord, data=json.dumps({"content": text[:1900]}).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": "ym_auto_updater"})))
+    if cfg.notify_tg_token and cfg.notify_tg_chat:
+        targets.append(("텔레그램", lambda: urllib.request.Request(
+            f"https://api.telegram.org/bot{cfg.notify_tg_token}/sendMessage",
+            data=json.dumps({"chat_id": cfg.notify_tg_chat, "text": text[:3900]}).encode(), headers={"Content-Type": "application/json"})))
+    for name, mk in targets:
+        try:
+            urllib.request.urlopen(mk(), timeout=10).read()   # noqa: S310
+            res[name] = "보냄"
+        except Exception as e:
+            res[name] = redact(f"실패: {e}", cfg.notify_tg_token, cfg.notify_discord)
+    return res if strict else None
+
+
+def redact(text, *secrets_):
+    """오류 문장에서 봇 토큰·웹훅 주소를 가린다"""
+    text = str(text)
+    for s_ in secrets_:
+        if s_ and len(s_) >= 6:
+            text = text.replace(s_, "***")
+    text = re.sub(r"(/bot)\d+:[A-Za-z0-9_-]+", r"\1***", text)
+    return re.sub(r"(/api(?:/v\d+)?/webhooks/\d+/)[A-Za-z0-9_.-]+", r"\1***", text)
 
 
 # ---------------------------------------------------------------------------
@@ -1326,14 +1359,700 @@ def mcp_stdio(cfg, jobs, inp=sys.stdin, outp=sys.stdout):
 
 
 # ---------------------------------------------------------------------------
-# 웹 (대시보드 + JSON API + /mcp)
+# 웹에서 설정 고치기 (.env 읽고 쓰기 · 검사 · 확인)
+#  - 주석·순서는 그대로 두고 바뀐 줄만 고친다 (새 키는 끝에). 쓰기 전에 검사하고, 쓰기는 임시 파일 → fsync → .env.bak → 바꿔 끼우기
+#  - 실제 환경 변수(YAU_*)로 정해진 값은 .env보다 먼저라 웹에서 바꿀 수 없다 (잠김)
 # ---------------------------------------------------------------------------
+KEY_RE = re.compile(r"^YAU_[A-Za-z0-9_]+$")
+USER_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
+SECRET_KEYS = {"YAU_PASSWORD", "YAU_PASSWORD_HASH", "YAU_SESSION_SECRET", "YAU_MCP_TOKEN", "YAU_GITHUB_TOKEN",
+               "YAU_NOTIFY_DISCORD_WEBHOOK", "YAU_NOTIFY_TELEGRAM_TOKEN"}
+RESTART_KEYS = ("YAU_BIND", "YAU_PORT")
+ENV_LOCK = threading.RLock()
+
+
+def _f(k, label, kind="text", help="", **kw):
+    return {"k": k, "label": label, "kind": kind, "help": help, **kw}
+
+
+GENERAL_SCHEMA = [
+    {"title": "화면", "fields": [
+        _f("YAU_TITLE", "제목", ph="YM HUB"),
+        _f("YAU_SUBTITLE", "부제", ph="서버 앱 버전 확인 · Git / Docker 원클릭 업데이트")]},
+    {"title": "웹 서버", "note": "여는 주소·포트는 다시 시작해야 바뀝니다 (sudo systemctl restart ym-auto-updater)", "fields": [
+        _f("YAU_BIND", "여는 주소", help="127.0.0.1 = 이 서버 안에서만 (nginx 등을 앞에 두기) · 0.0.0.0 = 바깥에서도", ph="127.0.0.1", restart=True),
+        _f("YAU_PORT", "포트", "int", ph="8790", restart=True, min=1, max=65535),
+        _f("YAU_TRUSTED_PROXIES", "믿는 프록시", help="이 주소(쉼표, CIDR 가능)에서 온 X-Forwarded-For 로 손님 IP를 가려 로그인 실패를 셉니다",
+           ph="127.0.0.1,::1")]},
+    {"title": "확인 · 기록", "fields": [
+        _f("YAU_CACHE_SEC", "원격 버전 캐시 (초)", "int", ph="180", min=0),
+        _f("YAU_STATUS_CACHE_SEC", "화면에 보일 서버 상태 캐시 (초)", "int", ph="35", min=0),
+        _f("YAU_LOG_DIR", "기록 폴더", help=".env 기준 상대 경로 또는 절대 경로", ph="logs"),
+        _f("YAU_PYTHON", "크론 줄에 쓸 파이썬", help="비우면 지금 실행한 파이썬", ph=sys.executable or "python3")]},
+    {"title": "자동 수집 (서버의 GitHub 저장소 · 북오아시스 플러그인)", "fields": [
+        _f("YAU_SCAN_MATCH", "원격 주소 정규식", "regex", help="SCAN 폴더에서 찾은 git 저장소 중 원격 주소가 이것에 맞는 것만", ph=r"github\.com"),
+        _f("YAU_SCAN_EXCLUDE", "제외 경로 정규식", "regex", ph=r"/(node_modules|\.cache|site-packages|\.venv|venv|\.local|\.cargo|go/pkg)/"),
+        _f("YAU_SCAN_DEPTH", "찾을 깊이", "int", ph="4", min=1, max=10),
+        _f("YAU_SCAN_SEC", "다시 찾는 간격 (초)", "int", ph="600", min=0),
+        _f("YAU_VERSION_FILES", "버전 파일 후보", help="쉼표로 구분, {name} = 저장소 이름",
+           ph="VERSION,version.txt,{name}/__init__.py,package.json,pyproject.toml ..."),
+        _f("YAU_GITHUB_TOKEN", "GitHub 토큰", "secret", help="비공개 저장소의 VERSION·zip 을 받을 때 (contents:read 만)"),
+        _f("YAU_BO_OWNER", "북오아시스 플러그인 기본 계정", help="plugin_board 설치 기록에 없는 플러그인은 이 계정의 같은 이름 저장소로 봄"),
+        _f("YAU_BO_VERSION_URL", "플러그인 VERSION 주소", ph="https://raw.githubusercontent.com/{repo}/HEAD/VERSION"),
+        _f("YAU_BO_ZIP_URL", "플러그인 zip 주소", help="비우면 GitHub 기본 (codeload)")]},
+    {"title": "알림", "fields": [
+        _f("YAU_NOTIFY_DISCORD_WEBHOOK", "디스코드 웹훅 주소", "secret"),
+        _f("YAU_NOTIFY_TELEGRAM_TOKEN", "텔레그램 봇 토큰", "secret"),
+        _f("YAU_NOTIFY_TELEGRAM_CHAT", "텔레그램 채팅 ID")]},
+    {"title": "MCP (AI 클라이언트)", "fields": [
+        _f("YAU_MCP_TOKEN", "HTTP /mcp 토큰", "secret", gen=True, help="Authorization: Bearer <토큰> - 비우면 웹 아이디·비밀번호(Basic)로"),
+        _f("YAU_MCP_ALLOW_UPDATE", "바꾸는 도구 허용", "bool", help="켜면 MCP에서 update_app · update_group · cron_install 을 쓸 수 있음", ph="0")]},
+]
+HOST_SCHEMA = [
+    _f("NAME", "화면 이름"),
+    _f("ADDR", "IP", help="표시·구분용 (앱의 서버 칸에 IP를 써도 됨)"),
+    _f("SSH", "ssh 접속", help="user@ip - 비우거나 local 이면 이 서버에서 바로 실행 (비밀번호 없이 키로 들어갈 수 있어야 함)"),
+    _f("SSH_PORT", "ssh 포트", "int", ph="22", min=1, max=65535),
+    _f("SSH_KEY", "개인 키 경로", help="비우면 ~/.ssh 기본"),
+    _f("CRON", "자동 업데이트 시각", "cron", help="크론 5칸 (예: 17 4 * * *) - 이 서버 앱 중 자동(AUTO)인 것만. 비우면 자동 안 함"),
+    _f("CRON_EXTRA", "그 서버 crontab에 넣을 줄", "lines", sep="||", help="한 줄에 하나 (크론 5칸 + 명령)"),
+    _f("SCAN", "저장소 찾을 폴더", "lines", sep=",", help="한 줄에 하나 - 아래의 git 저장소를 스탠드얼론 앱으로 자동 등록"),
+    _f("SCAN_AUTO", "찾은 앱도 자동 업데이트", "bool", ph="0"),
+    _f("BO_PLUGINS", "BookOasis plugins 폴더", "lines", sep=",", help="호스트 경로 (metadata/ 의 부모) - 설치된 플러그인 자동 등록"),
+]
+ALL = ("git", "compose", "cmd", "boplugin")
+APP_SCHEMA = [
+    _f("NAME", "화면 이름"),
+    _f("TYPE", "종류", "select", options=[["git", "git (저장소)"], ["compose", "compose (도커)"], ["cmd", "cmd (직접 명령)"],
+                                          ["boplugin", "boplugin (북오아시스 플러그인)"]], ph="git"),
+    _f("HOST", "서버", "host", help="비우면 이 서버"),
+    _f("GROUP", "그룹", "group", help="비우면 종류에 따라 (boplugin → 북오아시스 플러그인, 나머지 → 스탠드얼론)"),
+    _f("DIR", "폴더", help="git 저장소 / compose 폴더 / plugins/metadata/<플러그인>", types=("git", "compose", "boplugin")),
+    _f("URL", "열기 주소", help="카드의 [열기 ↗]"),
+    _f("AUTO", "자동 업데이트", "bool", help="서버의 자동 업데이트 시각에 새 버전이면 업데이트", ph="0"),
+    _f("SYSTEMD", "systemd 서비스", help="업데이트 뒤 재시작할 서비스 · auto (저장소 이름과 같은 서비스) · off - 비우면 그룹 설정"),
+    _f("BRANCH", "브랜치", help="비우면 추적 브랜치", types=("git",)),
+    _f("REMOTE", "원격 이름", ph="origin", types=("git",)),
+    _f("VERSION_FILE", "버전 파일", help="저장소 안 경로 - 비우면 VERSION 등 자동, 없으면 커밋", types=("git",)),
+    _f("VERSION_REGEX", "버전 정규식", "regex", help="그룹 1 = 버전", types=("git",)),
+    _f("SERVICE", "compose 서비스", help="비우면 전체", types=("compose",)),
+    _f("CONTAINER", "컨테이너", help="버전을 읽을 컨테이너 (비우면 서비스에서 찾음)", types=("compose",)),
+    _f("VERSION_LABEL", "버전 라벨", ph="org.opencontainers.image.version", types=("compose",)),
+    _f("CHECK_PULL", "docker pull 로 비교", "bool", ph="0", types=("compose",)),
+    _f("VERSION_CMD", "현재 버전 명령", types=("compose", "cmd")),
+    _f("REMOTE_VERSION_URL", "최신 버전 주소", types=("compose", "cmd")),
+    _f("REMOTE_VERSION_REGEX", "최신 버전 정규식", "regex", help="그룹 1 = 버전", types=("compose", "cmd")),
+    _f("REMOTE_VERSION_CMD", "최신 버전 명령", types=("cmd",)),
+    _f("REPO", "GitHub 저장소", help="owner/이름", types=("git", "boplugin")),
+    _f("UPDATE_CMD", "업데이트 명령", help="주면 기본 업데이트(git pull / compose pull+up) 대신 이 명령 (cmd 는 꼭)"),
+    _f("PRE", "업데이트 전 명령", help="폴더 안에서"),
+    _f("POST", "업데이트 뒤 명령", help="폴더 안에서"),
+    _f("HEALTH_URL", "상태 확인 주소", help="업데이트 뒤 응답이 올 때까지 확인"),
+    _f("TIMEOUT", "시간 제한 (초)", "int", ph="1800", min=10),
+    _f("SKIP", "숨기기", "bool", help="자동으로 찾은 앱을 목록에서 숨김", ph="0", discovered_only=True),
+]
+GROUP_SCHEMA = [
+    _f("NAME", "화면 이름"),
+    _f("SYSTEMD", "systemd 기본", help="이 그룹 앱의 SYSTEMD 기본값 (auto / off / 서비스 이름)"),
+    _f("POST", "마무리 명령", help="이 그룹 앱을 업데이트한 뒤 서버마다 한 번 (예: docker restart bookoasis)"),
+    _f("AUTO", "찾은 앱 자동 업데이트 기본", "bool", ph="0"),
+]
+for _s in APP_SCHEMA:
+    _s.setdefault("types", ALL)
+APP_FIELDS = [x["k"] for x in APP_SCHEMA]
+HOST_FIELDS = [x["k"] for x in HOST_SCHEMA]
+GROUP_FIELDS = [x["k"] for x in GROUP_SCHEMA]
+GENERAL_KEYS = [f["k"] for sec in GENERAL_SCHEMA for f in sec["fields"]]
+_KIND = {**{f["k"]: f for sec in GENERAL_SCHEMA for f in sec["fields"]}}
+
+
+def env_quote(v):
+    """값 → .env 에 적을 글 (parse_env 로 다시 읽으면 같은 값)"""
+    v = "" if v is None else str(v)
+    if "\n" in v or "\r" in v:
+        raise ValueError("값에 줄바꿈을 넣을 수 없습니다")
+    if v == v.strip() and not re.search(r"\s#", v) and v[:1] not in ("'", '"'):
+        return v
+    if "'" not in v:
+        return "'" + v + "'"
+    if '"' not in v:
+        return '"' + v + '"'
+    raise ValueError("값에 ' 와 \" 를 함께 쓰면서 앞뒤 공백이나 ' #' 를 둘 수 없습니다")
+
+
+def env_apply(text, changes):
+    """changes {KEY: 값 또는 None(지우기)} 를 .env 글에 반영 - 주석·순서 그대로, 같은 키가 여러 줄이면 하나로, 새 키는 끝에"""
+    for k in changes:
+        if not KEY_RE.match(k):
+            raise ValueError(f"설정 이름은 YAU_ 로 시작하는 영문·숫자·_ 만: {k}")
+    out, seen = [], set()
+    for raw in (text or "").splitlines():
+        s_ = raw.strip()
+        body = s_[7:].lstrip() if s_.startswith("export ") else s_
+        key = body.split("=", 1)[0].strip() if ("=" in body and not s_.startswith("#")) else None
+        if key in changes:
+            if key not in seen and changes[key] is not None:
+                out.append(f"{key}={env_quote(changes[key])}")
+            seen.add(key)
+            continue
+        out.append(raw)
+    new = [k for k, v in changes.items() if v is not None and k not in seen]
+    if new:
+        while out and not out[-1].strip():
+            out.pop()
+        out.append("")
+        out += [f"{k}={env_quote(changes[k])}" for k in new]
+    return "\n".join(out) + "\n" if out else ""
+
+
+def read_env_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def write_env_text(path, text):
+    """임시 파일 → fsync → 지금 것을 .env.bak 으로 → 바꿔 끼우기 (권한 600)"""
+    path = os.path.abspath(path)
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(path):
+            st = os.stat(path)
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+            shutil.copyfile(path, path + ".bak")
+            os.chmod(path + ".bak", 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def locked_keys():
+    """실제 환경 변수로 정해져 있어 .env 를 고쳐도 안 바뀌는 키"""
+    return sorted(k for k in os.environ if k.startswith("YAU_"))
+
+
+CRON_RANGES = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
+CRON_NAMES = {3: "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec", 4: "sun|mon|tue|wed|thu|fri|sat"}
+CRON_MACROS = ("@reboot", "@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly")
+
+
+def cron_check(expr):
+    """크론 시각 (5칸 또는 @daily 등) → 문제 설명 (괜찮으면 "")"""
+    parts = (expr or "").split()
+    if len(parts) == 1 and parts[0].startswith("@"):
+        return "" if parts[0] in CRON_MACROS else f"모르는 크론 단축어: {parts[0]}"
+    if len(parts) != 5:
+        return f"크론 시각은 5칸이어야 합니다 (분 시 일 월 요일): {expr!r}"
+    for i, (part, (lo, hi)) in enumerate(zip(parts, CRON_RANGES)):
+        names = CRON_NAMES.get(i)
+        for item in part.split(","):
+            base, _, step = item.partition("/")
+            if step and not step.isdigit():
+                return f"{i + 1}번째 칸 간격이 숫자가 아닙니다: {item}"
+            if base == "*":
+                continue
+            for v in base.split("-", 1):
+                if v.isdigit():
+                    if not lo <= int(v) <= hi:
+                        return f"{i + 1}번째 칸은 {lo}~{hi}: {item}"
+                elif not (names and re.fullmatch(names, v.lower())):
+                    return f"{i + 1}번째 칸을 읽을 수 없습니다: {item}"
+    return ""
+
+
+def validate_env(env, env_path=""):
+    """.env 내용 검사 → (오류, 주의) - 오류가 있으면 저장하지 않는다"""
+    errs, warns = [], []
+    g = lambda k: (env.get(k) or "").strip()
+    for k, v in env.items():
+        if not v:
+            continue
+        kind = _KIND.get(k, {}).get("kind")
+        suffix = k.rsplit("_", 1)[-1]
+        if kind == "int" or re.match(r"^YAU_(HOST_.+_SSH_PORT|APP_.+_TIMEOUT)$", k):
+            if not re.fullmatch(r"\d+", v.strip()):
+                errs.append(f"{k}: 숫자여야 합니다 ({v})")
+                continue
+            f = _KIND.get(k) or {}
+            n = int(v)
+            if (f.get("min") is not None and n < f["min"]) or (f.get("max") is not None and n > f["max"]) \
+                    or (k.endswith("_SSH_PORT") and not 1 <= n <= 65535):
+                errs.append(f"{k}: 범위를 벗어났습니다 ({v})")
+        if kind == "regex" or re.match(r"^YAU_APP_.+_(VERSION_REGEX|REMOTE_VERSION_REGEX)$", k):
+            try:
+                re.compile(v)
+            except re.error as e:
+                errs.append(f"{k}: 정규식 오류 - {e}")
+        if re.match(r"^YAU_HOST_.+_CRON$", k):
+            why = cron_check(v)
+            if why:
+                errs.append(f"{k}: {why}")
+        if re.match(r"^YAU_HOST_.+_CRON_EXTRA$", k):
+            for line in [x.strip() for x in v.split("||") if x.strip()]:
+                p = line.split()
+                head = " ".join(p[:1] if p and p[0].startswith("@") else p[:5])
+                if (p and p[0].startswith("@") and len(p) < 2) or (not p[0].startswith("@") and len(p) < 6):
+                    errs.append(f"{k}: 시각 다음에 명령이 있어야 합니다: {line}")
+                elif cron_check(head):
+                    errs.append(f"{k}: {cron_check(head)}")
+        if suffix in ("SSH",) and k.startswith("YAU_HOST_") and v.lower() != "local" and re.search(r"\s", v):
+            errs.append(f"{k}: user@ip 모양이어야 합니다 ({v})")
+    if g("YAU_USER") and not USER_RE.match(g("YAU_USER")):
+        errs.append("YAU_USER: 아이디는 영문·숫자·_.@- 만 (64자까지)")
+    for part in _ids(g("YAU_TRUSTED_PROXIES")):
+        try:
+            ipaddress.ip_network(part, strict=False)
+        except ValueError:
+            errs.append(f"YAU_TRUSTED_PROXIES: IP나 CIDR이 아닙니다 ({part})")
+    if not errs:
+        try:
+            cfg = Config(env, env_path)
+        except (ValueError, KeyError) as e:
+            errs.append(str(e).strip("'\""))
+            cfg = None
+        if cfg:
+            hosts = set(cfg.hosts)
+            for k in env:
+                m = re.match(r"^YAU_HOST_(.+)_(%s)$" % "|".join(sorted(HOST_FIELDS, key=len, reverse=True)), k)
+                if m and m.group(1) not in hosts:
+                    warns.append(f"{k}: YAU_HOSTS 에 없는 서버 {m.group(1)} 의 설정이라 쓰이지 않습니다")
+            for h in cfg.hosts.values():
+                if h.key and not h.remote and not os.path.exists(h.key):
+                    warns.append(f"서버 {h.id}: 개인 키 {h.key} 가 없습니다")
+            for a in cfg.static_apps.values():
+                if a.dir and not a.dir.startswith("/"):
+                    warns.append(f"앱 {a.id}: 폴더는 절대 경로로 적어 주세요 ({a.dir})")
+            if not cfg.hosts and not cfg.static_apps:
+                warns.append("서버도 앱도 없습니다 - [서버] 또는 [앱]에서 더해 주세요")
+            if cfg.bind not in ("127.0.0.1", "localhost", "::1") and not cfg.has_login and not cfg.allow_noauth:
+                errs.append("바깥(YAU_BIND)에 열려면 로그인 비밀번호가 있어야 합니다")
+    return errs, warns
+
+
+def config_summary(cfg):
+    return {"hosts": len(cfg.hosts), "apps": len(cfg.static_apps), "groups": len(cfg.groups),
+            "scan_hosts": sum(1 for h in cfg.hosts.values() if h.scan or h.bo_plugins)}
+
+
+def save_env_changes(jobs, changes=None, raw=None, dry=False, check=True):
+    """.env 에 바뀐 값을 쓰고 설정을 다시 읽는다 (dry=True면 검사만). → {ok, errors, warnings, ...}"""
+    cfg = jobs.cfg
+    path = cfg.env_path
+    if not path:
+        raise ValueError(".env 경로를 모릅니다 (--env)")
+    with ENV_LOCK:
+        old_text = read_env_text(path)
+        new_text = raw if raw is not None else env_apply(old_text, changes or {})
+        if raw is not None:
+            new_text = new_text.replace("\r\n", "\n")
+            if new_text and not new_text.endswith("\n"):
+                new_text += "\n"
+        file_env, old_env = parse_env(new_text), parse_env(old_text)
+        env = {**file_env, **{k: v for k, v in os.environ.items() if k.startswith("YAU_")}}
+        touched = set(changes or {}) if raw is None else {k for k in set(file_env) | set(old_env) if file_env.get(k) != old_env.get(k)}
+        locked = sorted(set(locked_keys()) & touched)
+        errs, warns = validate_env(env, path) if check else ([], [])
+        if locked:
+            errs.insert(0, "실제 환경 변수로 정해져 있어 .env 로는 바꿀 수 없습니다: " + ", ".join(locked))
+        res = {"ok": not errs, "errors": errs, "warnings": warns, "changed": sorted(touched),
+               "restart": [k for k in RESTART_KEYS if k in touched]}
+        if errs or dry:
+            if not errs:
+                res["summary"] = config_summary(Config(env, path))
+            res["saved"] = False
+            return res
+        if new_text == old_text:
+            res["saved"] = False
+            return res
+        write_env_text(path, new_text)
+        try:
+            new_cfg = Config(env, path)
+        except (ValueError, KeyError):
+            if check:
+                raise
+            new_cfg = None   # (검사 없이 쓴 로그인 정보: 나머지 설정에 오류가 있으면 지금 것에 그 값만)
+        if new_cfg is None:
+            for k, attr in (("YAU_USER", "user"), ("YAU_PASSWORD", "password"), ("YAU_PASSWORD_HASH", "password_hash"),
+                            ("YAU_SESSION_SECRET", "session_secret")):
+                setattr(cfg, attr, (env.get(k) or ("admin" if k == "YAU_USER" else "")).strip())
+            cfg.env = env
+        else:
+            jobs.cfg = new_cfg
+            with CACHE.lock:
+                CACHE.data.clear()
+        res.update(saved=True, summary=config_summary(jobs.cfg))
+        return res
+
+
+def _vals(values, fields, prefix):
+    """화면에서 온 {FIELD: 값} → {YAU_..._FIELD: 값 또는 None(비우면 지우기)}"""
+    out = {}
+    for k, v in (values or {}).items():
+        if k not in fields:
+            raise ValueError(f"모르는 칸: {k}")
+        v = "" if v is None else str(v).strip()
+        out[prefix + k] = v if v != "" else None
+    return out
+
+
+def _list_set(env, key, item, add=True):
+    cur = _ids(env.get(key, ""))
+    if add and item not in cur:
+        cur.append(item)
+    if not add:
+        cur = [x for x in cur if x != item]
+    return {key: ",".join(cur) or None}
+
+
+def config_changes(cfg, body):
+    """화면의 저장 요청 → .env 바꿀 값들"""
+    op = body.get("op")
+    env = cfg.env
+    if op == "general":
+        vals = body.get("values") or {}
+        bad = [k for k in vals if k not in GENERAL_KEYS]
+        if bad:
+            raise ValueError("모르는 설정: " + ", ".join(bad))
+        return {k: (str(v).strip() or None) if v is not None else None for k, v in vals.items()}
+    oid = str(body.get("id") or "").strip()
+    if op in ("host", "host_delete", "app", "app_delete", "group", "group_delete") and not ID_RE.match(oid):
+        raise ValueError("이름(id)은 영문·숫자·_ 만 씁니다")
+    if op == "host":
+        ch = _vals(body.get("values"), HOST_FIELDS, f"YAU_HOST_{oid}_")
+        if oid not in cfg.hosts:
+            ch.update(_list_set(env, "YAU_HOSTS", oid))
+        return ch
+    if op == "host_delete":
+        users = [a.id for a in cfg.static_apps.values() if a.host.id == oid]
+        if users:
+            raise ValueError(f"이 서버를 쓰는 앱이 있습니다: {', '.join(users)} - 앱의 서버를 먼저 바꾸거나 지워 주세요")
+        ch = {f"YAU_HOST_{oid}_{k}": None for k in HOST_FIELDS}
+        ch.update(_list_set(env, "YAU_HOSTS", oid, add=False))
+        return ch
+    if op == "app":
+        ch = _vals(body.get("values"), APP_FIELDS, f"YAU_APP_{oid}_")
+        if not body.get("discovered") and oid not in _ids(env.get("YAU_APPS")):
+            ch.update(_list_set(env, "YAU_APPS", oid))
+        return ch
+    if op == "app_delete":
+        ch = {f"YAU_APP_{oid}_{k}": None for k in APP_FIELDS}
+        if oid in _ids(env.get("YAU_APPS")):
+            ch.update(_list_set(env, "YAU_APPS", oid, add=False))
+        return ch
+    if op == "group":
+        ch = _vals(body.get("values"), GROUP_FIELDS, f"YAU_GROUP_{oid}_")
+        if oid not in ("app", "boplugin") and oid not in _ids(env.get("YAU_GROUPS")):
+            ch.update(_list_set(env, "YAU_GROUPS", oid))
+        return ch
+    if op == "group_delete":
+        if oid in ("app", "boplugin"):
+            raise ValueError("기본 그룹은 지울 수 없습니다 (설정만 비울 수 있음)")
+        users = [a.id for a in cfg.apps.values() if a.group == oid]
+        if users:
+            raise ValueError(f"이 그룹을 쓰는 앱이 있습니다: {', '.join(users)}")
+        ch = {f"YAU_GROUP_{oid}_{k}": None for k in GROUP_FIELDS}
+        ch.update(_list_set(env, "YAU_GROUPS", oid, add=False))
+        return ch
+    raise ValueError(f"모르는 저장 종류: {op}")
+
+
+def _pick(env, prefix, fields):
+    out = {}
+    for k in fields:
+        v = env.get(prefix + k)
+        if v is not None and v != "":
+            out[k] = v
+    return out
+
+
+def config_view(cfg):
+    """설정 화면에 보낼 값 (비밀 값은 '있음'만)"""
+    env = cfg.env
+    locked = set(locked_keys())
+    general, secret_set = {}, []
+    for k in GENERAL_KEYS:
+        if k in SECRET_KEYS:
+            if env.get(k):
+                secret_set.append(k)
+        else:
+            general[k] = env.get(k, "")
+    hosts = [{"id": h.id, "values": _pick(env, f"YAU_HOST_{h.id}_", HOST_FIELDS), "label": h.label()} for h in cfg.hosts.values()]
+    try:
+        cfg.discover()
+    except Exception:   # noqa: BLE001 - 찾기 실패는 scan_errors 로
+        pass
+    apps, seen = [], set()
+    for aid in _ids(env.get("YAU_APPS")):
+        a = cfg.static_apps.get(aid)
+        apps.append({"id": aid, "kind": "static", "values": _pick(env, f"YAU_APP_{aid}_", APP_FIELDS),
+                     "label": a.name if a else aid, "host_label": a.host.label() if a else ""})
+        seen.add(aid)
+    for a in cfg.apps.values():
+        if a.id in seen:
+            continue
+        seed = {k[len(f"YAU_APP_{a.id}_"):]: v for k, v in a.seed.items() if v}
+        apps.append({"id": a.id, "kind": "discovered", "values": _pick(env, f"YAU_APP_{a.id}_", APP_FIELDS), "found": seed,
+                     "label": a.name, "host_label": a.host.label()})
+        seen.add(a.id)
+    for aid, sd in cfg.skipped.items():
+        if aid not in seen:
+            apps.append({"id": aid, "kind": "discovered", "values": _pick(env, f"YAU_APP_{aid}_", APP_FIELDS), "label": aid,
+                         "found": {k[len(f"YAU_APP_{aid}_"):]: v for k, v in sd.items() if v}, "host_label": sd.get(f"YAU_APP_{aid}_HOST", "")})
+            seen.add(aid)
+    field_re = re.compile(r"^YAU_APP_(.+?)_(%s)$" % "|".join(sorted(APP_FIELDS, key=len, reverse=True)))
+    for k in env:   # 자동 수집에서 찾지 못한 앱에 남은 설정
+        m = field_re.match(k)
+        if m and m.group(1) not in seen:
+            seen.add(m.group(1))
+            apps.append({"id": m.group(1), "kind": "orphan", "values": _pick(env, f"YAU_APP_{m.group(1)}_", APP_FIELDS), "label": m.group(1)})
+    groups = [{"id": g["id"], "builtin": g["id"] in ("app", "boplugin"), "values": _pick(env, f"YAU_GROUP_{g['id']}_", GROUP_FIELDS),
+               "label": g["name"]} for g in cfg.groups.values()]
+    path = os.path.abspath(cfg.env_path) if cfg.env_path else ""
+    writable = bool(path) and (os.access(path, os.W_OK) if os.path.exists(path) else os.access(os.path.dirname(path), os.W_OK))
+    return {"schema": {"general": GENERAL_SCHEMA, "host": HOST_SCHEMA, "app": APP_SCHEMA, "group": GROUP_SCHEMA},
+            "general": general, "secret_set": secret_set, "hosts": hosts, "apps": apps, "groups": groups,
+            "locked": sorted(locked), "env_path": path, "writable": writable, "scan_errors": cfg.scan_errors}
+
+
+def draft_config(cfg, changes):
+    env = dict(cfg.env)
+    for k, v in changes.items():
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = v
+    return Config(env, cfg.env_path)
+
+
+def check_host_draft(cfg, body):
+    """[접속 확인] - 저장 전 값으로 ssh 접속, 쓰는 도구(git·docker·crontab·systemctl), 폴더가 있는지"""
+    oid = str(body.get("id") or "").strip()
+    if not ID_RE.match(oid):
+        raise ValueError("이름(id)은 영문·숫자·_ 만 씁니다")
+    ch = _vals(body.get("values"), HOST_FIELDS, f"YAU_HOST_{oid}_")
+    env = dict(cfg.env)
+    for k, v in ch.items():
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = v
+    errs = [e for e in validate_env({k: v for k, v in env.items() if k.startswith(f"YAU_HOST_{oid}_")})[0]]
+    if errs:
+        return {"ok": False, "errors": errs}
+    h = Host(oid, env)
+    dirs = h.scan + [d.rstrip("/") + "/metadata" for d in h.bo_plugins]
+    script = ('echo "@@WHO@@"; echo "$(hostname) · $(id -un)"; echo "@@TOOLS@@"; '
+              'for c in git docker crontab systemctl; do if command -v $c >/dev/null 2>&1; then echo "$c:ok"; else echo "$c:없음"; fi; done; '
+              'echo "@@DIRS@@"; ' + "".join(f'if [ -d {_q(d)} ]; then echo {_q(d + ":ok")}; else echo {_q(d + ":없음")}; fi; ' for d in dirs))
+    t0 = time.time()
+    rc, out, err = run(h, script, timeout=25)
+    sec = sections(out)
+    res = {"ok": rc == 0 and "WHO" in sec, "target": h.ssh or "이 서버", "seconds": round(time.time() - t0, 1)}
+    if not res["ok"]:
+        res["errors"] = [(err or out).strip()[-800:] or f"종료 코드 {rc}"]
+        return res
+    res["who"] = sec.get("WHO", "")
+    res["tools"] = dict(x.split(":", 1) for x in sec.get("TOOLS", "").splitlines() if ":" in x)
+    res["dirs"] = dict(x.rsplit(":", 1) for x in sec.get("DIRS", "").splitlines() if ":" in x)
+    res["warnings"] = [f"{d} 폴더가 없습니다" for d, v in res["dirs"].items() if v != "ok"]
+    if h.cron:
+        res["warnings"] += [] if res["tools"].get("crontab") == "ok" or not h.remote else ["그 서버에 crontab 이 없습니다"]
+    return res
+
+
+def check_app_draft(cfg, body):
+    """[버전 확인] - 저장 전 값으로 앱을 만들어 현재·최신 버전을 바로 확인"""
+    oid = str(body.get("id") or "").strip()
+    if not ID_RE.match(oid):
+        raise ValueError("이름(id)은 영문·숫자·_ 만 씁니다")
+    ch = _vals(body.get("values"), APP_FIELDS, f"YAU_APP_{oid}_")
+    try:
+        draft = draft_config(cfg, ch)
+        cur = cfg.apps.get(oid)
+        if cur is not None and cur.seed:   # 자동으로 찾은 앱: 찾은 값 위에 덮어쓰기
+            env = dict(cur.seed)
+            env.update({k: v for k, v in draft.env.items() if k.startswith(f"YAU_APP_{oid}_")})
+        else:
+            env = draft.env
+        app = draft._fill(App(oid, env, draft.hosts))
+    except (ValueError, KeyError) as e:
+        return {"ok": False, "errors": [str(e).strip("'\"")]}
+    t0 = time.time()
+    r = check_app(app, cfg=draft)
+    return {"ok": bool(r.get("ok")), "result": {k: r.get(k) for k in ("state", "current", "latest", "current_patch", "latest_patch",
+                                                                       "note", "error", "service", "service_state", "dirty")},
+            "seconds": round(time.time() - t0, 1), "errors": [r["error"]] if r.get("error") else []}
+
+
+# ---------------------------------------------------------------------------
+# 로그인 (아이디·비밀번호 → 서명한 쿠키). 비밀번호는 PBKDF2 해시로 .env 의 YAU_PASSWORD_HASH 에
+# ---------------------------------------------------------------------------
+PBKDF2_ITER = 200_000
+COOKIE = "yau_session"
+
+
+def hash_password(pw, salt=None, it=PBKDF2_ITER):
+    salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt.encode(), it).hex()
+    return f"pbkdf2_sha256${it}${salt}${dk}"
+
+
+def check_password(cfg, user, pw):
+    ok_user = hmac.compare_digest(str(user or ""), cfg.user)
+    if cfg.password_hash:
+        try:
+            algo, it, salt, want = cfg.password_hash.split("$")
+            got = hashlib.pbkdf2_hmac("sha256", str(pw or "").encode("utf-8"), salt.encode(), int(it)).hex()
+            return ok_user and algo == "pbkdf2_sha256" and hmac.compare_digest(got, want)
+        except ValueError:
+            return False
+    if cfg.password:
+        return ok_user and hmac.compare_digest(str(pw or ""), cfg.password)
+    return False
+
+
+def _pw_gen(cfg, secret):
+    """비밀번호(또는 아이디)를 바꾸면 이 값이 바뀌어 예전 로그인 쿠키가 모두 풀린다"""
+    return hmac.new(secret.encode(), f"{cfg.user}|{cfg.password_hash or cfg.password}".encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def make_session(cfg, secret, days):
+    payload = f"{cfg.user}|{int(time.time() + days * 86400)}|{_pw_gen(cfg, secret)}"
+    sig = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=") + "." + sig
+
+
+def read_session(cfg, secret, token):
+    try:
+        b64, sig = (token or "").split(".", 1)
+        payload = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode()
+        if not hmac.compare_digest(hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest(), sig):
+            return None
+        user, exp, gen = payload.split("|")
+        if int(exp) < time.time() or user != cfg.user or not hmac.compare_digest(gen, _pw_gen(cfg, secret)):
+            return None
+        return user
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+class Throttle:
+    """로그인 실패를 IP(또는 계정)마다 센다 - 10분에 10번 넘으면 잠시 막음 (표는 크기 제한)"""
+    LIMIT, WINDOW, MAX_KEYS = 10, 600, 5000
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fails = {}
+
+    def _prune(self, now):
+        for k in [k for k, v in self.fails.items() if not v or v[-1] < now - self.WINDOW]:
+            del self.fails[k]
+        while len(self.fails) > self.MAX_KEYS:
+            del self.fails[min(self.fails, key=lambda k: self.fails[k][-1])]
+
+    def blocked(self, key):
+        now = time.time()
+        with self.lock:
+            v = [t for t in self.fails.get(key, []) if t > now - self.WINDOW]
+            return len(v) >= self.LIMIT
+
+    def fail(self, key):
+        now = time.time()
+        with self.lock:
+            v = [t for t in self.fails.get(key, []) if t > now - self.WINDOW] + [now]
+            self.fails[key] = v[-self.LIMIT:]
+            if len(self.fails) > self.MAX_KEYS:
+                self._prune(now)
+
+    def clear(self, key):
+        with self.lock:
+            self.fails.pop(key, None)
+
+
+def client_ip(peer, forwarded, trusted):
+    """믿는 프록시에서 온 요청이면 X-Forwarded-For 의 오른쪽부터 믿지 않는 첫 주소"""
+    nets = []
+    for part in _ids(trusted):
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            pass
+
+    def inside(ip):
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        if getattr(a, "ipv4_mapped", None):
+            a = a.ipv4_mapped
+        return any(a in n for n in nets)
+    if not inside(peer) or not forwarded:
+        return peer
+    for ip in reversed([x.strip() for x in forwarded.split(",") if x.strip()]):
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            return peer
+        if not inside(ip):
+            return ip
+    return peer
+
+
+def session_secret(jobs):
+    """로그인 쿠키 서명 키 - 없으면 만들어 .env 에 (못 쓰면 이번 실행 동안만)"""
+    cfg = jobs.cfg
+    if cfg.session_secret:
+        return cfg.session_secret
+    with ENV_LOCK:
+        if jobs.cfg.session_secret:
+            return jobs.cfg.session_secret
+        sec = secrets.token_urlsafe(32)
+        try:
+            save_env_changes(jobs, {"YAU_SESSION_SECRET": sec}, check=False)
+        except (OSError, ValueError):
+            pass
+        jobs.cfg.session_secret = sec
+        return sec
+
+
+# ---------------------------------------------------------------------------
+# 웹 (화면 + JSON API + /mcp) - 모든 화면·API는 로그인해야 (healthz, 로그인 화면과 그 정적 파일만 빼고)
+# ---------------------------------------------------------------------------
+WEB_DIR = os.path.join(HERE, "web")
+STATIC = {"theme.css": "text/css", "style.css": "text/css", "app.js": "text/javascript", "login.js": "text/javascript"}
+
+
+def _web_file(name):
+    with open(os.path.join(WEB_DIR, name), "rb") as f:
+        return f.read()
+
+
 def make_handler(cfg, jobs):
+    """cfg 는 시작할 때 값 - 웹에서 설정을 고치면 jobs.cfg 가 새 값으로 바뀌고, 요청마다 jobs.cfg 를 쓴다"""
+    jobs.cfg = cfg
+    throttle = Throttle()
+
     class H(BaseHTTPRequestHandler):
         server_version = f"ym_auto_updater/{__version__}"
+        timeout = 30   # 느린 손님이 연결을 붙잡고 있지 못하게
 
         def log_message(self, fmt, *a):   # 조용히
             pass
+
+        @property
+        def cfg(self):
+            return jobs.cfg
 
         def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
             data = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body, ensure_ascii=False, default=str)).encode("utf-8")
@@ -1343,65 +2062,125 @@ def make_handler(cfg, jobs):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "same-origin")
             for k, v in (extra or {}).items():
-                self.send_header(k, v)
+                if isinstance(v, list):
+                    for x in v:
+                        self.send_header(k, x)
+                else:
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
-        def _auth(self):
-            if not cfg.password:
-                return True
+        def _redirect(self, to):
+            self._send(302, b"", "text/plain", {"Location": to})
+
+        # ── 로그인 ──
+        def _ip(self):
+            return client_ip(self.client_address[0], self.headers.get("X-Forwarded-For", ""), self.cfg.trusted_proxies)
+
+        def _cookie(self):
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == COOKIE:
+                    return v
+            return ""
+
+        def _user(self):
+            """로그인한 사용자 (쿠키, 또는 스크립트용 Basic) - 없으면 None"""
+            c = self.cfg
+            if not c.has_login:
+                return None
+            tok = self._cookie()
+            if tok:
+                u = read_session(c, session_secret(jobs), tok)
+                if u:
+                    return u
             h = self.headers.get("Authorization", "")
             if h.startswith("Basic "):
+                ip = self._ip()
+                if throttle.blocked(ip):
+                    return None
                 try:
                     u, _, p = base64.b64decode(h[6:]).decode("utf-8").partition(":")
-                except Exception:
+                except Exception:   # noqa: BLE001
                     u, p = "", ""
-                if hmac.compare_digest(u, cfg.user) and hmac.compare_digest(p, cfg.password):
-                    return True
-            self._send(401, {"error": "로그인이 필요합니다"}, extra={"WWW-Authenticate": 'Basic realm="ym_auto_updater", charset="UTF-8"'})
-            return False
+                if check_password(c, u, p):
+                    return u
+                throttle.fail(ip)
+            return None
+
+        def _need_login(self, page=False):
+            if page:
+                self._redirect("login")
+            else:
+                self._send(401, {"error": "로그인이 필요합니다"})
+
+        def _set_cookie(self, value, days):
+            secure = "; Secure" if (self.headers.get("X-Forwarded-Proto", "").lower() == "https") else ""
+            age = f"; Max-Age={int(days * 86400)}" if days else ""
+            return {"Set-Cookie": f"{COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax{age}{secure}"}
 
         def _mcp_auth(self):
-            tok = cfg.mcp_token
+            tok = self.cfg.mcp_token
             h = self.headers.get("Authorization", "")
             if tok and h.startswith("Bearer ") and hmac.compare_digest(h[7:].strip(), tok):
                 return True
-            if not tok and not cfg.password:
+            if not tok and self._user():
                 return True
-            if not tok:
-                return self._auth()
-            self._send(401, {"error": "Bearer 토큰이 필요합니다 (YAU_MCP_TOKEN)"})
+            self._send(401, {"error": "Bearer 토큰(YAU_MCP_TOKEN) 또는 웹 아이디·비밀번호(Basic)가 필요합니다"})
             return False
 
         def _body(self):
             n = int(self.headers.get("Content-Length") or 0)
-            if n > 1_000_000:
+            if n < 0 or n > 1_000_000:
                 raise ValueError("너무 큽니다")
             raw = self.rfile.read(n) if n else b""
-            return json.loads(raw.decode("utf-8") or "{}")
+            data = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(data, (dict, list)):
+                raise ValueError("JSON 객체가 아닙니다")
+            return data
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            c = self.cfg
             if path == "/healthz":
                 return self._send(200, {"ok": True, "version": __version__})
-            if not self._auth():
-                return
+            if path.startswith("/static/") and path[8:] in STATIC:
+                return self._send(200, _web_file(path[8:]), STATIC[path[8:]] + "; charset=utf-8", {"Cache-Control": "no-cache"})
+            if path in ("/login", "/login.html"):
+                if self._user():
+                    return self._redirect("./")
+                return self._send(200, _web_file("login.html"), "text/html; charset=utf-8")
+            if path == "/api/auth/state":
+                return self._send(200, {"setup": not c.has_login, "user": self._user(), "title": c.title})
             if path in ("/", "/index.html"):
-                return self._send(200, PAGE.replace("__TITLE__", _html(cfg.title)).replace("__SUBTITLE__", _html(cfg.subtitle)),
-                                  "text/html; charset=utf-8")
+                if not self._user():
+                    return self._need_login(page=True)
+                return self._send(200, _web_file("index.html").replace(b"__TITLE__", _html(c.title).encode()), "text/html; charset=utf-8")
+            user = self._user()
+            if not user:
+                return self._need_login()
+            if path == "/api/info":
+                return self._send(200, {"version": __version__, "title": c.title, "subtitle": c.subtitle, "user": user,
+                                        "env_path": os.path.abspath(c.env_path) if c.env_path else ""})
             if path == "/api/apps":
                 force = "force=1" in qs
-                rows = status_all(cfg, force=force)
-                return self._send(200, {"apps": rows, "now": time.time(), "cache_sec": cfg.cache_sec,
-                                        "status_cache_sec": cfg.status_cache_sec, "running": list(jobs.running),
-                                        "groups": [{"id": g["id"], "name": g["name"], "post": bool(g["post"])} for g in cfg.groups.values()],
-                                        "scan_errors": cfg.scan_errors})
+                rows = status_all(c, force=force)
+                return self._send(200, {"apps": rows, "now": time.time(), "cache_sec": c.cache_sec,
+                                        "status_cache_sec": c.status_cache_sec, "running": list(jobs.running),
+                                        "groups": [{"id": g["id"], "name": g["name"], "post": bool(g["post"])} for g in c.groups.values()],
+                                        "scan_errors": c.scan_errors})
             if path == "/api/jobs":
                 return self._send(200, {"jobs": jobs.list()})
             if path == "/api/cron":
-                return self._send(200, {"hosts": [h.as_dict() for h in cfg.hosts.values()], "plan": cron_status(cfg)})
+                return self._send(200, {"hosts": [h.as_dict() for h in c.hosts.values()], "plan": cron_status(c)})
+            if path == "/api/config":
+                return self._send(200, config_view(c))
+            if path == "/api/config/raw":
+                return self._send(200, {"text": read_env_text(c.env_path) if c.env_path else "", "env_path": os.path.abspath(c.env_path or ""),
+                                        "locked": locked_keys()})
             return self._send(404, {"error": "없는 주소"})
 
         def do_POST(self):
@@ -1413,32 +2192,115 @@ def make_handler(cfg, jobs):
                     msg = self._body()
                 except ValueError:
                     return self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "JSON이 아닙니다"}})
-                outs = [r for r in (mcp_handle(cfg, jobs, m) for m in (msg if isinstance(msg, list) else [msg])) if r is not None]
+                outs = [r for r in (mcp_handle(self.cfg, jobs, m) for m in (msg if isinstance(msg, list) else [msg])) if r is not None]
                 if not outs:
                     return self._send(202, b"", "text/plain")
                 return self._send(200, outs if isinstance(msg, list) else outs[0])
-            if not self._auth():
-                return
             if self.headers.get("X-YAU") != "1":   # 다른 사이트의 폼 전송 막기 (화면의 fetch만 붙인다)
                 return self._send(403, {"error": "잘못된 요청"})
             try:
                 body = self._body()
-                if path == "/api/update":
-                    app = cfg.app(str(body.get("app", "")))
-                    job, new = jobs.start(app, by="web", force=bool(body.get("force")))
-                    return self._send(200, {"ok": True, "job": job["id"], "already": not new})
-                if path == "/api/update_group":
-                    host = cfg.host(body["host"]).id if body.get("host") else None
-                    started = update_group(cfg, jobs, str(body.get("group", "")), host=host, by="web")
-                    return self._send(200, {"ok": True, "jobs": [j["id"] for j in started],
-                                            "apps": sum(len(j["apps"]) for j in started)})
-                if path == "/api/cron/install":
-                    host = cfg.host(body["host"]).id if body.get("host") else None
-                    return self._send(200, {"ok": True, "done": cron_apply(cfg, host=host, remove=bool(body.get("remove")))})
+                if not isinstance(body, dict):
+                    raise ValueError("JSON 객체가 아닙니다")
+                if path.startswith("/api/auth/"):
+                    return self._auth_api(path, body)
+                if not self._user():
+                    return self._need_login()
+                return self._api(path, body)
             except (KeyError, ValueError) as e:
                 return self._send(400, {"ok": False, "error": str(e).strip("'\"")})
-            except Exception as e:
+            except Exception as e:   # noqa: BLE001
                 return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+        def _auth_api(self, path, body):
+            c = self.cfg
+            ip = self._ip()
+            if path == "/api/auth/logout":
+                return self._send(200, {"ok": True}, extra={"Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
+            if path == "/api/auth/setup":
+                if c.has_login:
+                    return self._send(403, {"ok": False, "error": "이미 계정이 있습니다"})
+                user, pw = str(body.get("username") or "").strip(), str(body.get("password") or "")
+                if not USER_RE.match(user):
+                    raise ValueError("아이디는 영문·숫자·_.@- 만 (64자까지)")
+                if len(pw) < 8:
+                    raise ValueError("비밀번호는 8자 이상으로 정해 주세요")
+                res = save_env_changes(jobs, {"YAU_USER": user, "YAU_PASSWORD_HASH": hash_password(pw), "YAU_PASSWORD": None}, check=False)
+                if res.get("errors"):
+                    raise ValueError(" / ".join(res["errors"]))
+                c = self.cfg
+                return self._send(200, {"ok": True}, extra=self._set_cookie(make_session(c, session_secret(jobs), 30), 30))
+            if path == "/api/auth/login":
+                if throttle.blocked(ip):
+                    return self._send(429, {"ok": False, "error": "로그인 실패가 많습니다. 10분 뒤에 다시 해 주세요"})
+                user, pw = str(body.get("username") or "").strip(), str(body.get("password") or "")
+                if not c.has_login or not check_password(c, user, pw):
+                    throttle.fail(ip)
+                    time.sleep(0.3)
+                    return self._send(401, {"ok": False, "error": "아이디 또는 비밀번호가 맞지 않습니다"})
+                throttle.clear(ip)
+                if c.password and not c.password_hash and "YAU_PASSWORD" not in os.environ:   # 예전 평문 비밀번호 → 해시로
+                    try:
+                        save_env_changes(jobs, {"YAU_PASSWORD_HASH": hash_password(pw), "YAU_PASSWORD": None}, check=False)
+                    except (OSError, ValueError):
+                        pass
+                days = 30 if body.get("remember", True) else 0.5
+                return self._send(200, {"ok": True}, extra=self._set_cookie(make_session(self.cfg, session_secret(jobs), days),
+                                                                           days if body.get("remember", True) else 0))
+            if path == "/api/auth/account":
+                if not self._user():
+                    return self._need_login()
+                key = "pw:" + c.user
+                if throttle.blocked(key):
+                    return self._send(429, {"ok": False, "error": "비밀번호 확인 실패가 많습니다. 10분 뒤에 다시 해 주세요"})
+                if not check_password(c, c.user, str(body.get("current") or "")):
+                    throttle.fail(key)
+                    raise ValueError("지금 비밀번호가 맞지 않습니다")
+                throttle.clear(key)
+                user = str(body.get("username") or c.user).strip()
+                new = str(body.get("new") or "")
+                if not USER_RE.match(user):
+                    raise ValueError("아이디는 영문·숫자·_.@- 만 (64자까지)")
+                if new and len(new) < 8:
+                    raise ValueError("새 비밀번호는 8자 이상으로 정해 주세요")
+                ch = {"YAU_USER": user}
+                if new:
+                    ch.update({"YAU_PASSWORD_HASH": hash_password(new), "YAU_PASSWORD": None})
+                res = save_env_changes(jobs, ch, check=False)
+                if res.get("errors"):
+                    raise ValueError(" / ".join(res["errors"]))
+                return self._send(200, {"ok": True}, extra=self._set_cookie(make_session(self.cfg, session_secret(jobs), 30), 30))
+            return self._send(404, {"error": "없는 주소"})
+
+        def _api(self, path, body):
+            c = self.cfg
+            if path == "/api/update":
+                app = c.app(str(body.get("app", "")))
+                job, new = jobs.start(app, by="web", force=bool(body.get("force")))
+                return self._send(200, {"ok": True, "job": job["id"], "already": not new})
+            if path == "/api/update_group":
+                host = c.host(body["host"]).id if body.get("host") else None
+                started = update_group(c, jobs, str(body.get("group", "")), host=host, by="web")
+                return self._send(200, {"ok": True, "jobs": [j["id"] for j in started], "apps": sum(len(j["apps"]) for j in started)})
+            if path == "/api/cron/install":
+                host = c.host(body["host"]).id if body.get("host") else None
+                return self._send(200, {"ok": True, "done": cron_apply(c, host=host, remove=bool(body.get("remove")))})
+            if path == "/api/config/save":
+                dry = bool(body.get("dry"))
+                if body.get("op") == "raw":
+                    res = save_env_changes(jobs, raw=str(body.get("text") or ""), dry=dry)
+                else:
+                    res = save_env_changes(jobs, config_changes(c, body), dry=dry)
+                return self._send(200, res)
+            if path == "/api/check/host":
+                return self._send(200, check_host_draft(c, body))
+            if path == "/api/check/app":
+                return self._send(200, check_app_draft(c, body))
+            if path == "/api/check/notify":
+                res = notify(c, f"🔔 {c.title} 알림 시험 ({datetime.now():%Y-%m-%d %H:%M})", strict=True)
+                if not res:
+                    raise ValueError("알림이 설정되어 있지 않습니다 (디스코드 웹훅 또는 텔레그램 봇 토큰·채팅 ID를 저장해 주세요)")
+                return self._send(200, {"ok": all(v == "보냄" for v in res.values()), "result": res})
             return self._send(404, {"error": "없는 주소"})
 
         def do_DELETE(self):   # MCP 세션 끝 (상태가 없어 할 일 없음)
@@ -1449,122 +2311,6 @@ def make_handler(cfg, jobs):
 
 def _html(s):
     return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
-
-
-PAGE = r"""<!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>__TITLE__</title>
-<style>
-:root{--bg:#0f1729;--card:#1b2740;--card2:#131d33;--line:#2c3b5c;--text:#e8edf7;--muted:#9fb0cc;--accent:#3b82f6;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI","Noto Sans KR",sans-serif}
-.wrap{max-width:1280px;margin:0 auto;padding:22px 20px 60px}h1{margin:0 0 6px;font-size:30px}.sub{color:var(--muted);margin:0 0 18px}
-.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}.tab{border:1px solid var(--line);background:var(--card);color:var(--text);padding:10px 18px;border-radius:10px;cursor:pointer;font:inherit;font-weight:600}
-.tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
-.bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px;font-size:13px;color:var(--muted)}
-.btn{border:1px solid var(--line);background:var(--card);color:var(--text);padding:7px 12px;border-radius:8px;cursor:pointer;font:inherit;font-size:13px;font-weight:600;text-decoration:none;display:inline-flex;align-items:center;gap:4px}
-.btn:hover{border-color:#4b6190}.btn.pri{background:var(--accent);border-color:var(--accent);color:#fff}.btn:disabled{opacity:.55;cursor:default}
-.okmark{color:var(--ok);font-weight:700}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(440px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
-.ch{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}.ch h2{margin:0;font-size:21px}.host{color:var(--muted);margin:4px 0 14px}
-.badge{font-size:12px;padding:4px 10px;border-radius:999px;white-space:nowrap;font-weight:600}
-.b-latest{background:rgba(34,197,94,.18);color:#86efac}.b-update{background:rgba(245,158,11,.2);color:#fcd34d}.b-error{background:rgba(239,68,68,.2);color:#fca5a5}.b-dirty{background:rgba(239,68,68,.15);color:#fdba74}.b-run{background:rgba(59,130,246,.22);color:#93c5fd}
-.vs{display:grid;grid-template-columns:1fr 1fr;gap:12px}.v{background:var(--card2);border-radius:10px;padding:12px 14px}.v small{color:var(--muted)}.v b{display:block;font-size:17px;margin-top:4px;word-break:break-all}
-.note{font-size:13px;color:var(--muted);margin:12px 0 10px;word-break:break-all}.note.err{color:#fca5a5}.acts{display:flex;gap:8px;flex-wrap:wrap}
-pre{background:#0a1120;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:320px;overflow:auto;margin:10px 0 0}
-table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:8px;text-align:left;vertical-align:top}
-.hidden{display:none}
-.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px}.chip{border:1px solid var(--line);background:var(--card2);color:var(--text);padding:6px 12px;border-radius:999px;cursor:pointer;font:inherit;font-size:13px}
-.chip.on{border-color:var(--accent);background:rgba(59,130,246,.2)}.chip b{color:#fcd34d;margin-left:4px}
-.filters input[type=search]{background:var(--card2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px;min-width:200px}
-.filters label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:5px}
-.sec{margin:0 0 26px}.sech{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line)}
-.sech h3{margin:0;font-size:19px}.sech h3 small{font-size:13px;color:var(--muted);font-weight:500;margin-left:6px}
-.warn{background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fcd34d;border-radius:10px;padding:8px 12px;font-size:13px;margin-bottom:12px}.muted{color:var(--muted)}code{font-size:12px}
-@media(max-width:560px){.wrap{padding:16px 12px 40px}.grid{grid-template-columns:1fr}.card{padding:14px}.v{padding:10px 12px}.v b{font-size:15px}h1{font-size:24px}}
-</style></head><body><div class="wrap">
-<h1>__TITLE__</h1><p class="sub">__SUBTITLE__</p>
-<div class="tabs"><button class="tab on" data-t="apps">업데이트 관리</button><button class="tab" data-t="cron">서버별 크론</button><button class="tab" data-t="jobs">실행 기록</button></div>
-<div class="bar"><button class="btn" id="refresh">↻ 현재 탭 새로고침</button><span id="stat"></span></div>
-<div id="v-apps"><div class="filters" id="filters"></div><div id="scanwarn"></div><div id="secs"></div></div>
-<div id="v-cron" class="hidden"></div>
-<div id="v-jobs" class="hidden"></div>
-</div>
-<script>
-const $=s=>document.querySelector(s);let tab='apps',timer=null,running=[],APPS=[],GROUPS=[],F={g:'all',q:'',only:false};
-const ORDER={update:0,dirty:1,error:2,latest:3};
-const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const fmt=t=>t?new Date(t*1000).toLocaleTimeString('ko-KR',{hour12:false}):'';
-async function api(p,body){const r=await fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json','X-YAU':'1'},body:JSON.stringify(body)}:{});
-  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||r.status);return d}
-const BADGE={latest:['b-latest','최신 버전'],update:['b-update','업데이트 가능'],error:['b-error','확인 실패'],dirty:['b-dirty','로컬 수정 있음'],run:['b-run','업데이트 중...']};
-function card(a){const st=running.includes(a.id)?'run':a.state,[cls,txt]=BADGE[st]||BADGE.error;
-  const patch=a.current_patch||a.latest_patch?`현재 패치 ${esc(a.current_patch||'?')} · 원격 패치 ${esc(a.latest_patch||'?')} · ${esc(a.host_label)}`:'';
-  const note=a.ok?[a.type==='git'?`${esc(a.name)} · ${esc(a.note)}`:a.type==='boplugin'?esc(a.note):patch||esc(a.host_label),a.type!=='git'&&a.type!=='boplugin'?esc(a.note):'',
-    a.dirty&&a.dirty.length?'로컬 수정: '+esc(a.dirty.join(', ')):'',
-    a.service?`<span style="color:${a.service_state==='active'?'#86efac':'#fca5a5'}">⚙ systemd ${esc(a.service)}: ${esc(a.service_state||'?')}</span>`:''].filter(Boolean).join('<br>'):esc(a.error);
-  const can=st==='update'||st==='dirty'||(a.ok&&a.type==='cmd'&&st!=='run'&&(!a.latest||a.latest==='?'));
-  return `<div class="card"><div class="ch"><h2>${esc(a.name)}</h2><span class="badge ${cls}">${txt}</span></div>
-  <div class="host">서버 · ${esc(a.host_label)}${a.dir?` · <code>${esc(a.dir)}</code>`:''}</div>
-  <div class="vs"><div class="v"><small>현재 버전</small><b>${esc(a.current||'?')}</b></div><div class="v"><small>최신 버전 / 원격</small><b>${esc(a.latest||'?')}</b></div></div>
-  <div class="note ${a.ok?'':'err'}">${note}</div>
-  <div class="acts">${st==='run'?'<button class="btn" disabled>업데이트 중...</button>':can?`<button class="btn pri" data-up="${esc(a.id)}" data-force="${st==='dirty'?1:0}">${st==='dirty'?'강제 업데이트':'업데이트'}</button>`:`<button class="btn" disabled>${a.ok?'최신 버전입니다':'확인 실패'}</button>`}
-  ${a.url?`<a class="btn" href="${esc(a.url)}" target="_blank" rel="noopener">${/github\.com/.test(a.url)?'GitHub':esc(a.name.split(' (')[0])+' 열기'} ↗</a>`:''}</div></div>`}
-function render(){const q=F.q.toLowerCase(),cnt=g=>APPS.filter(a=>g==='all'||a.group===g),upd=l=>l.filter(a=>a.state==='update').length;
-  $('#filters').innerHTML=[{id:'all',name:'전체'},...GROUPS].filter(g=>g.id==='all'||cnt(g.id).length).map(g=>{const l=cnt(g.id),u=upd(l);
-    return `<button class="chip ${F.g===g.id?'on':''}" data-g="${esc(g.id)}">${esc(g.name)} ${l.length}${u?`<b>↑${u}</b>`:''}</button>`}).join('')
-    +`<input type="search" id="q" placeholder="이름·경로·저장소 검색" value="${esc(F.q)}"><label><input type="checkbox" id="only" ${F.only?'checked':''}>업데이트 가능만</label>`;
-  const secs=GROUPS.filter(g=>F.g==='all'||F.g===g.id).map(g=>{const all=APPS.filter(a=>a.group===g.id);if(!all.length)return'';
-    const l=all.filter(a=>(!F.only||a.state==='update')&&(!q||[a.name,a.id,a.dir,a.repo,a.host_label].join(' ').toLowerCase().includes(q)))
-      .sort((x,y)=>(ORDER[x.state]??9)-(ORDER[y.state]??9)||x.name.localeCompare(y.name));const u=upd(all);
-    return `<div class="sec"><div class="sech"><h3>${esc(g.name)}<small>${all.length}개 · 업데이트 가능 ${u}</small></h3>
-      ${u?`<button class="btn pri" data-upg="${esc(g.id)}" data-n="${u}" data-post="${g.post?1:0}">업데이트 가능 ${u}개 모두 업데이트</button>`:''}</div>
-      <div class="grid">${l.map(card).join('')||'<p class="muted">조건에 맞는 앱이 없습니다.</p>'}</div></div>`}).join('');
-  $('#secs').innerHTML=secs||'<p class="muted">.env의 YAU_APPS 또는 YAU_HOST_&lt;서버&gt;_SCAN / _BO_PLUGINS 를 적어 주세요.</p>';
-  const qi=$('#q');qi.oninput=()=>{F.q=qi.value;const p=qi.selectionStart;render();const n=$('#q');n.focus();n.setSelectionRange(p,p)};
-  $('#only').onchange=e=>{F.only=e.target.checked;render()}}
-document.addEventListener('click',e=>{const c=e.target.closest('[data-g]');if(c){F.g=c.dataset.g;render()}});
-document.addEventListener('click',async e=>{const b=e.target.closest('[data-upg]');if(!b)return;const g=b.dataset.upg,gn=(GROUPS.find(x=>x.id===g)||{}).name||g;
-  if(!confirm(`${gn}에서 업데이트 가능한 ${b.dataset.n}개를 모두 업데이트할까요?`+(b.dataset.post==='1'?'\n(서버마다 차례로 업데이트한 뒤 마무리 명령을 한 번만 실행합니다)':'')))return;
-  try{const d=await api('/api/update_group',{group:g});alert(d.apps?`${d.apps}개 업데이트를 시작했습니다 (실행 기록 탭에서 진행 확인)`:'업데이트할 앱이 없습니다');loadApps(false);poll()}
-  catch(err){alert('실패: '+err.message)}});
-async function loadApps(force){$('#stat').textContent='조회 중...';
-  try{const d=await api('/api/apps'+(force?'?force=1':''));running=d.running||[];APPS=d.apps;GROUPS=d.groups||[];
-    const se=Object.entries(d.scan_errors||{});$('#scanwarn').innerHTML=se.length?`<div class="warn">자동 수집 실패: ${se.map(([k,v])=>esc(k)+' - '+esc(v)).join('<br>')}</div>`:'';
-    render();
-    $('#stat').innerHTML=`<span class="okmark">✓ 조회 완료</span> 최근 조회: ${fmt(d.now)} · 서버 상태 ${d.status_cache_sec}초 / 업데이트 버전 ${Math.round(d.cache_sec/60)}분 캐시`;
-    if(running.length)poll();}catch(e){$('#stat').textContent='조회 실패: '+e.message}}
-function poll(){clearTimeout(timer);timer=setTimeout(async()=>{const d=await api('/api/jobs').catch(()=>null);if(!d)return poll();
-  const now=d.jobs.filter(j=>j.state==='running').map(j=>j.app);if(now.length)return poll();loadApps(false);if(tab==='jobs')loadJobs()},2500)}
-document.addEventListener('click',async e=>{const b=e.target.closest('[data-up]');if(!b)return;const id=b.dataset.up,force=b.dataset.force==='1';
-  if(!confirm(`${id} 을(를) ${force?'로컬 수정을 무시하고 ':''}업데이트할까요?`))return;
-  try{await api('/api/update',{app:id,force});running.push(id);loadApps(false);poll()}catch(err){alert('업데이트 실패: '+err.message)}});
-async function loadCron(){$('#stat').textContent='crontab 읽는 중...';
-  try{const d=await api('/api/cron');
-    const hosts=d.hosts.map(h=>`<tr><td><b>${esc(h.name)}</b></td><td>${esc(h.addr)}</td><td>${h.remote?esc(h.ssh):'이 관리 서버'}</td><td><code>${esc(h.cron||'-')}</code></td><td>${h.cron_extra.length}줄</td>
-      <td><button class="btn" data-cron="${esc(h.id)}">이 서버 크론 넣기</button></td></tr>`).join('');
-    const plan=d.plan.map(p=>`<div class="card" style="margin-top:12px"><div class="ch"><h2 style="font-size:17px">${esc(p.title)}</h2>
-      <span class="badge ${p.error?'b-error':p.same?'b-latest':'b-update'}">${p.error?'읽기 실패':p.same?'설정과 같음':'다름 - 넣기 필요'}</span></div>
-      <div class="host">crontab: ${esc(p.target)}</div>${p.error?`<div class="note err">${esc(p.error)}</div>`:''}
-      <small class="muted">.env 설정</small><pre>${esc(p.lines.join('\n')||'(없음)')}</pre>
-      ${p.same||p.error?'':`<small class="muted">지금 crontab</small><pre>${esc((p.installed||['(없음)']).join('\n'))}</pre>`}</div>`).join('');
-    $('#v-cron').innerHTML=`<div class="card"><div class="ch"><h2 style="font-size:19px">서버 (IP별)</h2><button class="btn pri" data-cron="">모든 서버 크론 넣기</button></div>
-      <table><tr><th>서버</th><th>IP</th><th>접속</th><th>자동 업데이트 시각</th><th>그 서버 추가 줄</th><th></th></tr>${hosts}</table></div>${plan}`;
-    $('#stat').innerHTML=`<span class="okmark">✓ 조회 완료</span> 최근 조회: ${fmt(Date.now()/1000)}`}catch(e){$('#stat').textContent='조회 실패: '+e.message}}
-document.addEventListener('click',async e=>{const b=e.target.closest('[data-cron]');if(!b)return;const h=b.dataset.cron;
-  if(!confirm((h?h+' 서버의':'모든 서버의')+' crontab에 .env 설정대로 넣을까요? (ym_auto_updater 표시 사이만 바뀝니다)'))return;
-  try{const d=await api('/api/cron/install',{host:h||null});alert('넣었습니다: '+d.done.map(x=>x.target+' '+x.tag).join(', '));loadCron()}catch(err){alert('실패: '+err.message)}});
-async function loadJobs(){try{const d=await api('/api/jobs');
-  $('#v-jobs').innerHTML=d.jobs.length?d.jobs.map(j=>`<div class="card" style="margin-bottom:12px"><div class="ch"><h2 style="font-size:17px">${esc(j.name)} <span class="muted" style="font-size:13px">${esc(j.host)} · ${esc(j.by)}</span></h2>
-    <span class="badge ${j.state==='running'?'b-run':j.ok?'b-latest':'b-error'}">${j.state==='running'?'진행 중':j.ok?'완료':'실패'}</span></div>
-    <div class="host">${fmt(j.started)}${j.ended?' ~ '+fmt(j.ended):''} · ${esc(j.before||'?')} → ${esc(j.after||'?')}</div><pre>${esc(j.log.join('\n'))}</pre></div>`).join(''):'<p class="muted">아직 업데이트 기록이 없습니다.</p>';
-  $('#stat').innerHTML=`<span class="okmark">✓ 조회 완료</span> 최근 조회: ${fmt(Date.now()/1000)}`;if(d.jobs.some(j=>j.state==='running'))poll()}catch(e){$('#stat').textContent='조회 실패: '+e.message}}
-function show(t){tab=t;document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
-  ['apps','cron','jobs'].forEach(x=>$('#v-'+x).classList.toggle('hidden',x!==t));(t==='apps'?loadApps:t==='cron'?loadCron:loadJobs)(false)}
-document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>show(b.dataset.t));
-$('#refresh').onclick=()=>tab==='apps'?loadApps(true):tab==='cron'?loadCron():loadJobs();
-loadApps(false);
-</script></body></html>"""
 
 
 # ---------------------------------------------------------------------------
@@ -1649,14 +2395,17 @@ def main(argv=None):
         mcp_stdio(cfg, jobs)
         return 0
     if a.cmd == "serve":
-        if not cfg.password and cfg.bind not in ("127.0.0.1", "localhost", "::1") and not cfg.allow_noauth:
-            print("YAU_PASSWORD 없이 바깥(YAU_BIND)에 열 수 없습니다. 비밀번호를 정하거나 YAU_ALLOW_NOAUTH=1", file=sys.stderr)
+        if not cfg.has_login and cfg.bind not in ("127.0.0.1", "localhost", "::1") and not cfg.allow_noauth:
+            print("계정(비밀번호) 없이 바깥(YAU_BIND)에 열 수 없습니다. 먼저 YAU_BIND=127.0.0.1 로 열어 브라우저에서 관리자 계정을 만들거나,\n"
+                  "그래도 바깥에서 계정을 만들려면 YAU_ALLOW_NOAUTH=1 (처음 들어온 사람이 관리자가 됩니다)", file=sys.stderr)
             return 2
         os.makedirs(cfg.log_dir, exist_ok=True)
         srv = ThreadingHTTPServer((cfg.bind, cfg.port), make_handler(cfg, jobs))
         auto = sum(1 for h in cfg.hosts.values() if h.scan or h.bo_plugins)
         print(f"ym_auto_updater {__version__}: http://{cfg.bind}:{cfg.port}/  (직접 적은 앱 {len(cfg.static_apps)}개, 서버 {len(cfg.hosts)}개"
               + (f" 중 {auto}개는 자동 수집" if auto else "") + ", MCP: /mcp)")
+        if not cfg.has_login:
+            print("  아직 계정이 없습니다 - 브라우저로 들어가 관리자 아이디·비밀번호를 만들어 주세요")
         try:
             srv.serve_forever()
         except KeyboardInterrupt:

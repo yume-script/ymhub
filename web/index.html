@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ko" data-theme="dark" data-accent="amber">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#141517">
+<meta name="robots" content="noindex">
+<title>__TITLE__</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700&display=swap">
+<script>
+  (function () { try { var t = JSON.parse(localStorage.getItem('yau_theme') || '{}') || {};
+    document.documentElement.setAttribute('data-theme', t.theme || 'dark');
+    document.documentElement.setAttribute('data-accent', t.accent || 'amber'); } catch (e) { /* 저장소를 못 쓰는 브라우저 */ } })();
+</script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" crossorigin="anonymous" referrerpolicy="no-referrer">
+<link rel="stylesheet" href="static/theme.css">
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body class="has-sidebar">
+<header class="topbar">
+  <button type="button" class="icon-btn menu-btn" id="menuBtn" title="메뉴" aria-label="메뉴"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="brand" href="./"><span class="brand-mark shell-mark"><svg class="logo-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.6-4.5L4 8"/><path d="M4 3v5h5"/><path d="M4 13a8 8 0 0 0 14.6 4.5L20 16"/><path d="M20 21v-5h-5"/></svg><span class="brand-ver" id="ver"></span></span>
+    <span class="brand-name">__TITLE__</span></a>
+  <div class="crumbs"><span>__TITLE__</span><span class="sep">›</span><b id="crumb"></b></div>
+  <div class="shell-gap"></div>
+  <span class="top-stat" id="stat"></span>
+</header>
+<nav class="sidebar" id="nav" aria-label="메뉴">
+  <div class="nav-group"><div class="nav-head">대시보드</div><div class="nav-items">
+    <a class="nav-link" href="#apps" data-page="apps"><span class="app-icon"><i class="fa-solid fa-arrows-rotate"></i></span><span>업데이트 관리</span></a>
+    <a class="nav-link" href="#jobs" data-page="jobs"><span class="app-icon"><i class="fa-solid fa-clock-rotate-left"></i></span><span>실행 기록</span></a>
+    <a class="nav-link" href="#cron" data-page="cron"><span class="app-icon"><i class="fa-solid fa-calendar-days"></i></span><span>서버별 크론</span></a>
+  </div></div>
+  <div class="nav-group"><div class="nav-head">설정</div><div class="nav-items">
+    <a class="nav-link" href="#hosts" data-page="hosts"><span class="app-icon"><i class="fa-solid fa-server"></i></span><span>서버</span></a>
+    <a class="nav-link" href="#appcfg" data-page="appcfg"><span class="app-icon"><i class="fa-solid fa-cubes"></i></span><span>앱</span></a>
+    <a class="nav-link" href="#groups" data-page="groups"><span class="app-icon"><i class="fa-solid fa-layer-group"></i></span><span>그룹</span></a>
+    <a class="nav-link" href="#general" data-page="general"><span class="app-icon"><i class="fa-solid fa-sliders"></i></span><span>일반 설정</span></a>
+    <a class="nav-link" href="#raw" data-page="raw"><span class="app-icon"><i class="fa-solid fa-file-code"></i></span><span>.env 직접 고치기</span></a>
+  </div></div>
+  <div class="nav-footer">
+    <a class="nav-link" href="#" id="themeLink"><span class="app-icon"><i class="fa-solid fa-palette"></i></span><span>화면 (테마)</span></a>
+    <div class="nav-account"><span class="avatar" id="avatar">A</span><div class="who"><b id="whoName"></b><span>관리자</span></div>
+      <button type="button" class="icon-btn" id="acctBtn" title="계정 (아이디·비밀번호)" aria-label="계정"><i class="fa-solid fa-key"></i></button>
+      <button type="button" class="icon-btn" id="logoutBtn" title="로그아웃" aria-label="로그아웃"><i class="fa-solid fa-right-from-bracket"></i></button></div>
+  </div>
+</nav>
+<div class="nav-scrim" id="scrim"></div>
+<div class="main"><div class="page" id="page"></div></div>
+<script src="static/app.js"></script>
+</body>
+</html>
