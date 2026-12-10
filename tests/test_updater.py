@@ -269,9 +269,11 @@ BASIC = {"Authorization": "Basic " + base64.b64encode(b"admin:pw").decode()}
 
 def test_http(server):
     assert req(server + "/healthz")[0] == 200
-    assert req(server + "/")[0] == 401
+    code, body = req(server + "/")            # 로그인 안 했으면 로그인 화면으로
+    assert code == 200 and 'id="loginForm"' in body
+    assert req(server + "/api/apps")[0] == 401
     code, body = req(server + "/", headers=BASIC)
-    assert code == 200 and "YM HUB" in body
+    assert code == 200 and "YM HUB" in body and 'id="nav"' in body
     code, body = req(server + "/api/apps", headers=BASIC)
     assert code == 200 and json.loads(body)["apps"] == []
     # X-YAU 없으면 거부
