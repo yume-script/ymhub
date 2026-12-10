@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -1200,16 +1200,21 @@ def read_block(crontab, tag):
 
 
 def crontab_get(host):
-    rc, out, err = run(host, "crontab -l 2>/dev/null; true", timeout=30)
-    if rc != 0:
-        raise RuntimeError((err or out).strip() or f"crontab을 읽지 못했습니다 ({rc})")
-    return out
+    """지금 crontab 글. 명령은 bash -l 로 돌아 .bashrc·.profile·motd 가 찍는 글이 섞일 수 있어 표시 사이만 쓴다
+    (섞인 글을 crontab 으로 다시 넣으면 'bad minute' 로 거절된다)"""
+    rc, out, err = run(host, 'printf "%s\\n" "@@YAU_CRONTAB@@"; crontab -l 2>/dev/null; printf "\\n%s\\n" "@@YAU_END@@"', timeout=30)
+    if rc != 0 or "@@YAU_CRONTAB@@\n" not in out or "\n@@YAU_END@@" not in out:
+        raise RuntimeError((err or out).strip()[-500:] or f"crontab을 읽지 못했습니다 ({rc})")
+    body = out.split("@@YAU_CRONTAB@@\n", 1)[1].rsplit("\n@@YAU_END@@", 1)[0]
+    return body
 
 
 def crontab_put(host, text):
     rc, out, err = run(host, "crontab -", timeout=30, stdin=text)
     if rc != 0:
-        raise RuntimeError((err or out).strip() or f"crontab을 쓰지 못했습니다 ({rc})")
+        why = (err or out).strip() or f"종료 코드 {rc}"
+        first = next((ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")), "")
+        raise RuntimeError(f"crontab을 쓰지 못했습니다: {why}" + (f" (첫 줄: {first[:120]})" if "bad" in why and first else ""))
 
 
 def cron_status(cfg):
@@ -1240,12 +1245,21 @@ def cron_apply(cfg, host=None, remove=False):
             continue
         groups.setdefault(p["target"].id if p["target"].remote else "local", (p["target"], []))[1].append(p)
     for _key, (target, plans) in groups.items():
-        text = crontab_get(target)
+        old = crontab_get(target)
+        text = old
         for p in plans:
             lines = [] if remove else p["lines"]
+            for ln in lines:
+                f = ln.split()
+                if ln.strip() and not ln.lstrip().startswith("#") and cron_check(" ".join(f[:1] if f[0].startswith("@") else f[:5])):
+                    raise ValueError(f"{p['title']}: 크론 줄이 잘못되었습니다 - {ln}")
             text = replace_block(text, p["tag"], lines)
             done.append({"tag": p["tag"], "target": target.label() if target.remote else "이 관리 서버", "lines": len(lines)})
-        crontab_put(target, text)
+        changed = text.strip() != old.strip()
+        for d in done[-len(plans):]:
+            d["changed"] = changed
+        if changed:   # 바뀐 것이 없으면 crontab 을 건드리지 않는다
+            crontab_put(target, text)
     return done
 
 
